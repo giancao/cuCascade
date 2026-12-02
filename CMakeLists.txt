@@ -505,7 +505,16 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)
 endif()
 
 if(CUCASCADE_BUILD_IO)
+  include(FetchContent)
+  FetchContent_Declare(
+    cucascade_stdexec
+    GIT_REPOSITORY https://github.com/NVIDIA/stdexec.git
+    GIT_TAG d82c1708ccd531a1053f263f78d1d56df4e30587
+    SOURCE_SUBDIR header_only)
+  FetchContent_MakeAvailable(cucascade_stdexec)
   add_library(cucascade_io_objects OBJECT)
+  target_include_directories(cucascade_io_thirdparty SYSTEM INTERFACE
+                             "$<BUILD_INTERFACE:${cucascade_stdexec_SOURCE_DIR}/include>")
 
   # Apply warning flags to the io object library
   target_compile_options(

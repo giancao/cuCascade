@@ -39,6 +39,7 @@
 #include "io/rest/loopback_range_server.hpp"
 #include "io/rest/mock_authorizer.hpp"
 #include "launched_read.hpp"
+#include "utils/child_test_runner.hpp"
 #include "utils/test_memory_resources.hpp"
 
 #include <cucascade/cudf/datasource.hpp>
@@ -1364,4 +1365,33 @@ TEST_CASE("local opens share a generation until the file is replaced",
   CHECK(
     cucascade::test::wait_for_cache([&] { return cache.generation_count(fixture.path) == 1; }, 5s));
   CHECK(cache.retired_generation_count() == 0);
+}
+
+TEST_CASE("A local datasource fills and rolls back fs_cache through the KvikIO sender batch",
+          "[local_api_demo][demo_datasource][cache][uring]")
+{
+  if (cucascade::test::run_in_child("CUCASCADE_LOCAL_CACHE_DEMO_CHILD", std::chrono::seconds{30}))
+    return;
+  local_cache_fixture fixture;
+  auto file = fixture.context->open_io_object(fixture.path);
+  datasource source{fixture.context, file};
+  advise(source, fixture.bytes);
+  bool fail = false;
+  SECTION("prefetch both cache blocks before the scan") {}
+  SECTION("truncate the opened file after planning to force a backend read failure")
+  {
+    fail = true;
+  }
+  if (fail) std::filesystem::resize_file(fixture.path, 0);
+  auto terminal = std::make_shared<std::promise<prefetch_result>>();
+  auto ready    = terminal->get_future();
+  REQUIRE(source.prefetch_async([terminal](prefetch_result result) noexcept {
+    terminal->set_value(result);
+  }) == cucascade::io::prefetch_refusal::issued);
+  REQUIRE(ready.wait_for(std::chrono::seconds{5}) == std::future_status::ready);
+  auto result = ready.get();
+  CHECK(result.ok == !fail);
+  CHECK(result.covered == !fail);
+  CHECK(static_cast<bool>(source.prefetch_failure()) == fail);
+  if (!fail) CHECK(read_all(source) == local_pattern(fixture.bytes, 1));
 }

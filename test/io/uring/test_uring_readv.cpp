@@ -16,9 +16,12 @@
  */
 
 #include "utils/child_test_runner.hpp"
+#include "utils/page_cache_check.hpp"
 
 #include <cucascade/io/cache/types.hpp>
 #include <cucascade/io/io_request.hpp>
+#include <cucascade/io/local_file.hpp>
+#include <cucascade/io/local_read.hpp>
 #include <cucascade/io/types.hpp>
 #include <cucascade/io/uring/config.hpp>
 #include <cucascade/io/uring/types.hpp>
@@ -31,8 +34,6 @@
 
 #include <catch2/catch_all.hpp>
 #include <fcntl.h>
-#include <cucascade/io/local_read.hpp>
-
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <poll.h>
@@ -2092,4 +2093,385 @@ TEST_CASE("cuCascade local reader delivers eager reads and bounded ordered lease
     auto failed = reader.read({{4096, 8}}, {1, 4});
     CHECK_THROWS(stdexec::sync_wait(failed.next()));
   }
+}
+
+namespace {
+namespace api = kvikio::io::local;
+using kvikio::io::buffer_ring;
+using kvikio::io::device_view;
+using kvikio::io::direct_io_policy;
+using kvikio::io::host_view;
+
+struct local_demo {
+  pattern_file disk{4 * IO_BLOCK_SIZE};
+  ioctx_staging staging{1};
+  uring_ioctx ctx{1, staging.context()};
+  local_demo() { ctx.start(); }
+  ~local_demo() { ctx.shutdown(); }
+};
+template <class Sender>
+auto wait_value(Sender sender)
+{
+  return std::get<0>(stdexec::sync_wait(std::move(sender)).value());
+}
+
+bool run_demo_in_child()
+{
+  return cucascade::test::run_in_child("CUCASCADE_LOCAL_API_DEMO_CHILD", std::chrono::seconds{30});
+}
+}  // namespace
+
+TEST_CASE("Read one local file range into a caller buffer", "[local_api_demo][demo_read]")
+{
+  if (run_demo_in_child()) return;
+  local_demo demo;
+  auto io   = cucascade::io::local_file_io(demo.ctx);
+  auto file = io.open(demo.disk.path());
+  // Read the footer. A request crossing EOF reports the number actually read.
+  std::array<std::uint8_t, 8> footer{};
+  auto done = io.read(file, {{file->size() - 3, 8}, host_view{footer}});
+  REQUIRE(wait_value(std::move(done)) == 3);
+  CHECK(footer[2] == pattern_byte(file->size() - 1));
+  CHECK(footer[3] == 0);
+}
+
+TEST_CASE("Publish cuCascade cache blocks as each batch fragment becomes ready",
+          "[local_api_demo][demo_prefetch]")
+{
+  if (run_demo_in_child()) return;
+  local_demo demo;
+  auto io   = cucascade::io::local_file_io(demo.ctx);
+  auto file = io.open(demo.disk.path());
+  // The fs_cache owns the final destinations. The cookie identifies the real
+  // cached_chunk whose state can advance as soon as its host bytes are ready.
+  std::array<std::uint8_t, 8> data{};
+  cached_chunk a{19}, b{23};
+  a.data = data.data();
+  b.data = data.data() + 4;
+  for (auto* c : {&a, &b}) {
+    REQUIRE(c->state.mark_queued());
+    REQUIRE(c->state.mark_allocated());
+    cucascade::io::cache::chunk_fill claimed;
+    REQUIRE(c->state.take_loading(claimed));
+  }
+  auto batch = io.batch_read(
+    file,
+    {{{19, 8}, std::vector<api::host_fragment>{{19, {a.data, 4}, &a}, {23, {b.data, 4}, &b}}}},
+    {.priority = kvikio::io::io_priority::low});
+  unsigned published = 0;
+  while (auto ready = wait_value(batch.next_ready())) {
+    auto* c = static_cast<cached_chunk*>(ready->id);
+    REQUIRE((c == &a || c == &b));
+    CHECK(c->state.get_state() == cucascade::io::cache::chunk_state::loading);
+    CHECK(c->data[3] == pattern_byte(c->offset + 3));
+    CHECK(ready->bytes.offset == c->offset);
+    cucascade::io::cache::publish_chunk_fill(std::span{&c, 1}, true);
+    ++published;
+  }
+  CHECK(published == 2);
+  CHECK(wait_value(batch.completion()) == 8);
+  CHECK(a.state.get_state() == cucascade::io::cache::chunk_state::cached);
+  CHECK(b.state.get_state() == cucascade::io::cache::chunk_state::cached);
+}
+
+TEST_CASE("Wait once for every GPU destination including a paired cache range",
+          "[local_api_demo][demo_gpu_batch]")
+{
+  if (run_demo_in_child()) return;
+  local_demo demo;
+  auto io   = cucascade::io::local_file_io(demo.ctx);
+  auto file = io.open(demo.disk.path());
+  std::uint8_t* gpu{};
+  REQUIRE(cudaMalloc(&gpu, 32) == cudaSuccess);
+  std::unique_ptr<std::uint8_t, decltype(&cudaFree)> owner{gpu, &cudaFree};
+  int device{};
+  REQUIRE(cudaGetDevice(&device) == cudaSuccess);
+  std::array<std::uint8_t, 4> cache{};
+  std::vector<api::host_fragment> fragments{{103, cache, cache.data()}};
+  // Wait only for the total. Read on another CUDA stream to verify the GPU
+  // transfers are already visible, then inspect retained records afterwards.
+  auto batch =
+    io.batch_read(file,
+                  {{{100, 16}, api::paired_target{std::move(fragments), {gpu, 16, device, {}}}},
+                   {{7, 16}, device_view{gpu + 16, 16, device, {}}}});
+  REQUIRE(wait_value(batch.completion()) == 32);
+  auto bytes = device_bytes_elsewhere(gpu, 32);
+  for (std::size_t i = 0; i < 32; ++i)
+    CHECK(bytes[i] == pattern_byte(i < 16 ? 100 + i : 7 + i - 16));
+  CHECK(cache.back() == pattern_byte(106));
+  unsigned events = 0;
+  while (wait_value(batch.next_ready()))
+    ++events;
+  CHECK(events == 3);
+  CHECK_THROWS_AS(
+    io.read(file, {{0, 16}, device_view{gpu, 16, device, {}}}, {.gds = api::gds_policy::require}),
+    std::system_error);
+}
+
+TEST_CASE("Return ring slots across threads and resume an idle ordered stream",
+          "[local_api_demo][demo_ring]")
+{
+  if (run_demo_in_child()) return;
+  local_demo demo;
+  auto io   = cucascade::io::local_file_io(demo.ctx);
+  auto file = io.open(demo.disk.path());
+  std::array<std::uint8_t, 16> first_slot{}, second_slot{};
+  auto stream = io.stream_read(
+    file, {{500, 160}, {10, 3}}, buffer_ring{{host_view{first_slot}, host_view{second_slot}}});
+  // A decoder holds both slots. Returning only the second slot on a different
+  // thread wakes a pending next() after all originally queued I/O has completed.
+  auto first  = wait_value(stream.next());
+  auto second = wait_value(stream.next());
+  REQUIRE(first->offset() == 500);
+  REQUIRE(second->offset() == 516);
+  std::promise<delivered_chunk> output;
+  auto pending = output.get_future();
+  auto op      = stdexec::connect(stream.next(), chunk_receiver{&output});
+  stdexec::start(op);
+  CHECK(pending.wait_for(std::chrono::milliseconds{20}) == std::future_status::timeout);
+  std::thread decoder{[lease = std::move(second)]() mutable { lease.reset(); }};
+  decoder.join();
+  REQUIRE(pending.wait_for(std::chrono::seconds{3}) == std::future_status::ready);
+  auto third = pending.get();
+  REQUIRE(third);
+  CHECK(third->bytes().data() == second_slot.data());
+  CHECK(third->file_range().offset == 532);
+  third.reset();
+  first.reset();
+  std::size_t count = 48;
+  while (auto chunk = wait_value(stream.next())) {
+    CHECK(chunk->offset() == (chunk->range_index() == 0 ? 500 + count : 10));
+    count += chunk->bytes().size();
+    chunk.reset();  // The slot is now available for another read.
+  }
+  CHECK(count == 163);
+  CHECK(stdexec::sync_wait(stream.close()).has_value());
+  REQUIRE_THROWS_AS(
+    io.stream_read(file, {}, buffer_ring{{host_view{first_slot}, host_view{first_slot}}}),
+    std::invalid_argument);
+}
+
+TEST_CASE("Write spill slices at explicit offsets and flush on the last write",
+          "[local_api_demo][demo_write]")
+{
+  if (run_demo_in_child()) return;
+  local_demo demo;
+  auto io   = cucascade::io::local_file_io(demo.ctx);
+  auto file = io.open(demo.disk.path(), kvikio::io::write_open_options{});
+  std::array<std::uint8_t, 4> high{9, 8, 7, 6}, low{1, 2, 3, 4};
+  // Submit both writes without waiting. Awaiting the second also fences the
+  // first write to the same open handle before fsync completes.
+  auto first = io.write(file, {{{4, 4}, high}}, {.direct_io = direct_io_policy::buffered});
+  auto last  = io.write(file, {{{0, 4}, low}}, {.flush = true});
+  REQUIRE(wait_value(std::move(last)) == 4);
+  CHECK(wait_value(std::move(first)) == 4);
+  CHECK(stdexec::sync_wait(io.flush(file)).has_value());
+  std::array<std::uint8_t, 8> result{};
+  REQUIRE(wait_value(io.read(io.open(demo.disk.path()), {{0, 8}, host_view{result}})) == 8);
+  CHECK(result == std::array<std::uint8_t, 8>{1, 2, 3, 4, 9, 8, 7, 6});
+  cucascade::test::check_page_cache_matches_disk(demo.disk.path());
+}
+
+TEST_CASE("Require O_DIRECT for an aligned spill and reject an unaligned write",
+          "[local_api_demo][demo_direct]")
+{
+  if (run_demo_in_child()) return;
+  local_demo demo;
+  auto io   = cucascade::io::local_file_io(demo.ctx);
+  auto file = io.open(demo.disk.path(), kvikio::io::write_open_options{});
+  aligned_bytes memory{IO_BLOCK_SIZE};
+  host_view block{memory.get(), IO_BLOCK_SIZE};
+  std::fill(block.begin(), block.end(), 0x35);
+  // The strict policy applies to submission and to any short-I/O retry.
+  auto opts = api::write_options{.direct_io = direct_io_policy::require, .flush = true};
+  REQUIRE(wait_value(io.write(file, {{{0, block.size()}, block}}, opts)) == block.size());
+  CHECK_THROWS(wait_value(io.write(file, {{{1, 7}, block}}, opts)));
+  std::array<std::uint8_t, 8> result{};
+  REQUIRE(wait_value(io.read(io.open(demo.disk.path()), {{0, 8}, host_view{result}})) == 8);
+  CHECK(std::all_of(result.begin(), result.end(), [](auto b) { return b == 0x35; }));
+  cucascade::test::check_page_cache_matches_disk(demo.disk.path());
+}
+
+TEST_CASE("Write from GPU memory to a local spill file", "[local_api_demo][demo_gpu_write]")
+{
+  if (run_demo_in_child()) return;
+  local_demo demo;
+  auto io   = cucascade::io::local_file_io(demo.ctx);
+  auto file = io.open(demo.disk.path(), kvikio::io::write_open_options{});
+  std::uint8_t* gpu{};
+  REQUIRE(cudaMalloc(&gpu, 4096) == cudaSuccess);
+  std::unique_ptr<std::uint8_t, decltype(&cudaFree)> owner{gpu, &cudaFree};
+  int device{};
+  REQUIRE(cudaGetDevice(&device) == cudaSuccess);
+  REQUIRE(cudaMemset(gpu, 0x57, 4096) == cudaSuccess);
+  // Prefer GDS while allowing this io_uring backend to stage the device source.
+  device_view source{gpu, 4096, device, {}};
+  REQUIRE(wait_value(io.write(
+            file, {{{0, 4096}, source}}, {.gds = api::gds_policy::prefer, .flush = true})) == 4096);
+  CHECK_THROWS_AS(io.write(file, {{{0, 4096}, source}}, {.gds = api::gds_policy::require}),
+                  std::system_error);
+  std::array<std::uint8_t, 8> result{};
+  REQUIRE(wait_value(io.read(io.open(demo.disk.path()), {{4088, 8}, host_view{result}})) == 8);
+  CHECK(std::all_of(result.begin(), result.end(), [](auto b) { return b == 0x57; }));
+  cucascade::test::check_page_cache_matches_disk(demo.disk.path());
+}
+
+TEST_CASE("Override the context submission scheduler for one request",
+          "[local_api_demo][demo_scheduler]")
+{
+  if (run_demo_in_child()) return;
+  local_demo demo;
+  stdexec::run_loop loop;
+  auto io = cucascade::io::local_file_io(demo.ctx, {.default_io_scheduler = loop.get_scheduler()});
+  auto file = io.open(demo.disk.path());
+  std::array<std::uint8_t, 4> deferred{}, immediate{};
+  auto queued = io.read(file, {{77, 4}, host_view{deferred}});
+  // The default scheduler has not run. A per-request override submits the
+  // independent read immediately to the same cuCascade io_uring engine.
+  REQUIRE(
+    wait_value(io.read(
+      file, {{10, 4}, host_view{immediate}}, {.io_scheduler = stdexec::inline_scheduler{}})) == 4);
+  CHECK(deferred.front() == 0);
+  CHECK(immediate.front() == pattern_byte(10));
+  loop.finish();
+  loop.run();
+  REQUIRE(wait_value(std::move(queued)) == 4);
+  CHECK(deferred.front() == pattern_byte(77));
+}
+
+TEST_CASE("Drain admitted reads on early close and observe an empty batch",
+          "[local_api_demo][demo_drain]")
+{
+  if (run_demo_in_child()) return;
+  local_demo demo;
+  stdexec::run_loop loop;
+  auto io = cucascade::io::local_file_io(demo.ctx, {.default_io_scheduler = loop.get_scheduler()});
+  auto file = io.open(demo.disk.path());
+  std::array<std::uint8_t, 4> slot{}, target{};
+  auto stream        = io.stream_read(file, {{0, 12}}, buffer_ring{{host_view{slot}}});
+  auto batch         = io.batch_read(file, {{{3, 4}, host_view{target}}});
+  auto closed_stream = stream.close();
+  auto closed_batch  = batch.close();
+  // The run loop controls CPU admission. Close before the first CQE, then
+  // drain before freeing caller storage. Observe the stopped batch separately.
+  loop.finish();
+  loop.run();
+  CHECK(stdexec::sync_wait(std::move(closed_stream)).has_value());
+  CHECK(stdexec::sync_wait(std::move(closed_batch)).has_value());
+  CHECK_FALSE(stdexec::sync_wait(batch.completion()));
+  CHECK_FALSE(stdexec::sync_wait(stream.next()));
+  CHECK(slot == std::array<std::uint8_t, 4>{});
+  auto empty = io.batch_read(file, {}, {.io_scheduler = stdexec::inline_scheduler{}});
+  CHECK(wait_value(empty.completion()) == 0);
+  CHECK_FALSE(wait_value(empty.next_ready()));
+  REQUIRE_THROWS_AS(io.batch_read(file, {{{file->size(), 4}, host_view{target}}}),
+                    std::out_of_range);
+}
+
+TEST_CASE("Recycle several caller slots concurrently over many ring revolutions",
+          "[local_api_demo][demo_ring_stress]")
+{
+  if (run_demo_in_child()) return;
+  local_demo demo;
+  auto io                     = cucascade::io::local_file_io(demo.ctx);
+  auto file                   = io.open(demo.disk.path());
+  constexpr std::size_t slots = 4;
+  std::array<std::array<std::uint8_t, 16>, slots> storage{};
+  std::vector<kvikio::io::slot_view> views;
+  for (auto& s : storage)
+    views.emplace_back(host_view{s});
+  auto stream = io.stream_read(file, {{0, 4096}}, buffer_ring{std::move(views)});
+  for (std::size_t pos = 0; pos < 4096;) {
+    // Park a decoder per lease, then release all of them against the same inbox.
+    std::array<delivered_chunk, slots> leases;
+    for (auto& chunk : leases) {
+      chunk = wait_value(stream.next());
+      REQUIRE(chunk);
+      REQUIRE(chunk->offset() == pos);
+      for (auto b : chunk->bytes())
+        REQUIRE(b == pattern_byte(pos++));
+    }
+    std::atomic<bool> go{};
+    std::vector<std::jthread> workers;
+    for (auto& chunk : leases)
+      workers.emplace_back([&go, c = std::move(chunk)]() mutable {
+        go.wait(false);
+        c.reset();
+      });
+    go.store(true);
+    go.notify_all();
+  }
+  CHECK_FALSE(wait_value(stream.next()));
+}
+
+TEST_CASE("Stream ordered file chunks through a bounded GPU slot",
+          "[local_api_demo][demo_gpu_ring]")
+{
+  if (run_demo_in_child()) return;
+  local_demo demo;
+  auto io   = cucascade::io::local_file_io(demo.ctx);
+  auto file = io.open(demo.disk.path());
+  int device{};
+  REQUIRE(cudaGetDevice(&device) == cudaSuccess);
+  std::uint8_t* dst{};
+  REQUIRE(cudaMalloc(&dst, 32) == cudaSuccess);
+  std::unique_ptr<std::uint8_t, decltype(&cudaFree)> owner{dst, &cudaFree};
+  // Each lease exposes the valid prefix. Finish the GPU consumer copy before
+  // returning its sole slot for the next chunk.
+  auto stream = io.stream_read(file, {{2, 35}}, buffer_ring{{device_view{dst, 32, device, {}}}});
+  std::size_t offset = 2;
+  while (auto chunk = wait_value(stream.next())) {
+    auto view = std::get<device_view>(chunk->data());
+    CHECK(view.data == dst);
+    auto bytes = device_bytes_elsewhere(view.data, view.size);
+    for (auto b : bytes)
+      CHECK(b == pattern_byte(offset++));
+    chunk.reset();
+  }
+  CHECK(offset == 37);
+}
+
+TEST_CASE("A later host range becomes ready before a delayed GPU range",
+          "[local_api_demo][demo_ready_order]")
+{
+  if (run_demo_in_child()) return;
+  local_demo demo;
+  auto io   = cucascade::io::local_file_io(demo.ctx);
+  auto file = io.open(demo.disk.path());
+  int device{};
+  REQUIRE(cudaGetDevice(&device) == cudaSuccess);
+  std::uint8_t* dst{};
+  REQUIRE(cudaMalloc(&dst, 16) == cudaSuccess);
+  std::unique_ptr<std::uint8_t, decltype(&cudaFree)> memory{dst, &cudaFree};
+  cudaStream_t stream{};
+  REQUIRE(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess);
+  std::unique_ptr<CUstream_st, decltype(&cudaStreamDestroy)> owner{stream, &cudaStreamDestroy};
+  std::array<std::uint8_t, 4> host{};
+  std::promise<void> allow_gpu;
+  auto gate = std::make_unique<std::future<void>>(allow_gpu.get_future());
+  // Hold only slice 0's CUDA stream. Slice 1's host notification lets the
+  // consumer act while the first slice still has a device transfer pending.
+  auto* token = gate.release();
+  auto status = cudaLaunchHostFunc(
+    stream,
+    [](void* arg) {
+      std::unique_ptr<std::future<void>> ready{static_cast<std::future<void>*>(arg)};
+      ready->wait_for(std::chrono::seconds{5});
+    },
+    token);
+  if (status != cudaSuccess) delete token;
+  REQUIRE(status == cudaSuccess);
+  auto batch = io.batch_read(
+    file, {{{90, 16}, device_view{dst, 16, device, stream}}, {{11, 4}, host_view{host}}});
+  auto first = wait_value(batch.next_ready());
+  allow_gpu.set_value();
+  REQUIRE(first);
+  CHECK(first->slice_index == 1);
+  CHECK(first->target == api::ready_target::host);
+  CHECK(host.back() == pattern_byte(14));
+  auto second = wait_value(batch.next_ready());
+  REQUIRE(second);
+  CHECK(second->slice_index == 0);
+  CHECK(second->target == api::ready_target::device);
+  CHECK(wait_value(batch.completion()) == 20);
 }

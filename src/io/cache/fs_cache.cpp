@@ -16,6 +16,8 @@
  * limitations under the License.
  */
 
+#include "local_prefetch.hpp"
+
 #include <cucascade/cuda/device_copy_batch.hpp>
 #include <cucascade/cuda/event.hpp>
 #include <cucascade/exec/semi_future.hpp>
@@ -1849,11 +1851,6 @@ bool fs_cache::prefetch(cache_handle& handle,
     auto admission = acquire_inflight_io();
     if (!admission) { throw std::runtime_error("fs_cache is shutting down"); }
     auto lifetime   = std::make_shared<exec::completion_controller::slot>(std::move(admission));
-    auto completion = std::make_shared<prepared_io_completion>(
-      [lifetime](std::span<fragment_handle const> completed, bool host_ok) noexcept {
-        std::ignore = lifetime;
-        publish_chunk_fill(completed, host_ok);
-      });
     done_owner =
       std::make_shared<exec::invocable<void(prefetch_result) noexcept>>(std::move(on_done));
     terminal = size_terminal{
@@ -1870,6 +1867,16 @@ bool fs_cache::prefetch(cache_handle& handle,
         std::ignore = ok ? req.producer->mark_ready() : req.producer->mark_load_failed();
         (*done_owner)({ok, resident});
       }};
+    if (auto* adapter = dynamic_cast<engine_ioctx*>(_io_ctx);
+        adapter && adapter->type() == io_context_type::uring) {
+      if (start_local_prefetch(*adapter, req.obj, prepared, lifetime, terminal)) return true;
+      return fail_setup();
+    }
+    auto completion = std::make_shared<prepared_io_completion>(
+      [lifetime](std::span<fragment_handle const> completed, bool host_ok) noexcept {
+        std::ignore = lifetime;
+        publish_chunk_fill(completed, host_ok);
+      });
     for (auto& slice : prepared) {
       slice.on_complete = completion;
       slice.priority    = io_priority::low;
