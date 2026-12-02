@@ -145,6 +145,17 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
       cucascade_io_tests
       PRIVATE CUCASCADE_TEST_KVIKIO_LIBRARY="$<TARGET_FILE:kvikio::kvikio>")
   endif()
+  # Only callers of the local sender facade need stdexec. Use the pinned headers
+  # for its integration test; production users can link STDEXEC::stdexec.
+  include(FetchContent)
+  FetchContent_Declare(
+    cucascade_stdexec
+    GIT_REPOSITORY https://github.com/NVIDIA/stdexec.git
+    GIT_TAG d82c1708ccd531a1053f263f78d1d56df4e30587
+    SOURCE_SUBDIR header_only)
+  FetchContent_MakeAvailable(cucascade_stdexec)
+  set_property(SOURCE io/uring/test_uring_readv.cpp APPEND PROPERTY
+               INCLUDE_DIRECTORIES "${cucascade_stdexec_SOURCE_DIR}/include")
   # Tests of src-private helpers (io/detail/..., the transport modules) include
   # them from src/.
   target_include_directories(cucascade_io_tests
@@ -275,7 +286,18 @@ target_include_directories(
   cucascade_topology_discovery_tests
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
           ${CMAKE_CURRENT_SOURCE_DIR}/utils
-          # Tests of src-private helpers (memory/detail/...) include them from
+          # Only callers of the local sender facade need stdexec. Use the pinned headers
+  # for its integration test; production users can link STDEXEC::stdexec.
+  include(FetchContent)
+  FetchContent_Declare(
+    cucascade_stdexec
+    GIT_REPOSITORY https://github.com/NVIDIA/stdexec.git
+    GIT_TAG d82c1708ccd531a1053f263f78d1d56df4e30587
+    SOURCE_SUBDIR header_only)
+  FetchContent_MakeAvailable(cucascade_stdexec)
+  set_property(SOURCE io/uring/test_uring_readv.cpp APPEND PROPERTY
+               INCLUDE_DIRECTORIES "${cucascade_stdexec_SOURCE_DIR}/include")
+  # Tests of src-private helpers (memory/detail/...) include them from
           # src/.
           ${PROJECT_SOURCE_DIR}/src)
 

@@ -31,6 +31,8 @@
 
 #include <catch2/catch_all.hpp>
 #include <fcntl.h>
+#include <cucascade/io/local_read.hpp>
+
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <poll.h>
@@ -730,7 +732,7 @@ TEST_CASE("io_uring blocked by seccomp fails start() with an actionable error", 
   cucascade::memory::numa_region_pinned_host_memory_resource upstream{0};
   cucascade::memory::fixed_size_host_memory_resource mr{
     0, upstream, 128UL << 20, 128UL << 20, block_size, 4, 0};
-  auto ctx = std::make_shared<uring_reactor::reactor_context>(cucascade::io::uring::config{}, &mr);
+  auto ctx = cucascade::io::uring::make_reactor_context(cucascade::io::uring::config{}, &mr);
 
   bool filtered = false;
   std::string error;
@@ -1968,4 +1970,126 @@ TEST_CASE("io_uring device reads order after the caller's default streams", "[io
   CHECK(wrong == 0);
   REQUIRE(cudaFree(destination) == cudaSuccess);
   ioctx.shutdown();
+}
+
+namespace {
+using delivered_chunk = std::optional<kvikio::io::chunk_lease>;
+
+struct chunk_receiver {
+  using receiver_concept = stdexec::receiver_t;
+  std::promise<delivered_chunk>* output;
+  void set_value(delivered_chunk chunk) && noexcept { output->set_value(std::move(chunk)); }
+  void set_error(std::exception_ptr e) && noexcept { output->set_exception(e); }
+  void set_stopped() && noexcept
+  { output->set_exception(std::make_exception_ptr(std::runtime_error("stopped"))); }
+};
+
+stdexec::task<std::vector<std::uint8_t>> collect(kvikio::io::read_stream& stream)
+{
+  std::vector<std::uint8_t> result;
+  while (auto chunk = co_await stream.next()) {
+    auto data = chunk->bytes();
+    result.insert(result.end(), data.begin(), data.end());
+  }
+  co_return result;
+}
+}  // namespace
+
+TEST_CASE("cuCascade local reader delivers eager reads and bounded ordered leases",
+          "[io][uring][local_reader]")
+{
+  pattern_file disk(8195);
+  ioctx_staging staging(1);
+  uring_ioctx ctx{1, staging.context()};
+  ctx.start();
+  auto reader = cucascade::io::open_local_reader(ctx, disk.path());
+  auto take   = [](kvikio::io::read_stream& stream) -> delivered_chunk {
+    return std::get<0>(stdexec::sync_wait(stream.next()).value());
+  };
+
+  SECTION("whole file is submitted before observation and read_at clamps to EOF")
+  {
+    std::vector<std::uint8_t> data(8200, 99);
+    auto done           = reader.read(data);
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (ctx.reactor_gauges().front().requests_started == 0) {
+      REQUIRE(std::chrono::steady_clock::now() < deadline);
+      std::this_thread::yield();
+    }
+    auto n = std::get<0>(stdexec::sync_wait(std::move(done)).value());
+    REQUIRE(n == 8195);
+    for (std::size_t i = 0; i < n; ++i)
+      REQUIRE(data[i] == pattern_byte(i));
+    CHECK(data[n] == 99);
+    REQUIRE_THROWS_AS(reader.read(std::span(data).first(1)), std::length_error);
+  }
+  SECTION("partial and past EOF")
+  {
+    std::array<std::uint8_t, 8> tail{};
+    REQUIRE(std::get<0>(*stdexec::sync_wait(reader.read_at(8192, tail))) == 3);
+    CHECK(tail[2] == pattern_byte(8194));
+    CHECK(std::get<0>(*stdexec::sync_wait(reader.read_at(9999, tail))) == 0);
+  }
+  SECTION("out of order release restarts an idle reactor")
+  {
+    auto stream = reader.read({{400, 12}, {5, 3}}, {2, 4});
+    auto first  = take(stream);
+    auto second = take(stream);
+    REQUIRE(first->offset() == 400);
+    REQUIRE(second->offset() == 404);
+    auto* recycled = second->bytes().data();
+    std::promise<delivered_chunk> pending;
+    auto result = pending.get_future();
+    auto op     = stdexec::connect(stream.next(), chunk_receiver{&pending});
+    stdexec::start(op);
+    CHECK(result.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+    CHECK_THROWS_AS(stdexec::sync_wait(stream.next()), std::logic_error);
+    second.reset();
+    REQUIRE(result.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    auto third = result.get();
+    REQUIRE(third->offset() == 408);
+    CHECK(third->bytes().data() == recycled);
+    CHECK(third->bytes()[3] == pattern_byte(411));
+    CHECK(first->bytes()[3] == pattern_byte(403));
+    third.reset();
+    auto last = take(stream);
+    REQUIRE(last->offset() == 5);
+    CHECK(last->bytes().size() == 3);
+    CHECK_FALSE(take(stream));
+  }
+  SECTION("coroutine consumes multiple revolutions including short chunks")
+  {
+    auto stream = reader.read({{55, 0}, {4000, 4097}, {12, 98}}, {2, 511});
+    auto bytes  = std::get<0>(stdexec::sync_wait(collect(stream)).value());
+    REQUIRE(bytes.size() == 4195);
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+      REQUIRE(bytes[i] == pattern_byte(i < 4097 ? 4000 + i : 12 + (i - 4097)));
+    }
+  }
+  SECTION("close stops next and an outstanding lease survives the stream")
+  {
+    delivered_chunk held;
+    {
+      auto stream = reader.read({{1, 20}}, {1, 4});
+      held        = take(stream);
+      std::promise<delivered_chunk> pending;
+      auto result = pending.get_future();
+      auto op     = stdexec::connect(stream.next(), chunk_receiver{&pending});
+      stdexec::start(op);
+      stream.close();
+      REQUIRE_THROWS_WITH(result.get(), "stopped");
+      CHECK_FALSE(stdexec::sync_wait(stream.next()));
+    }
+    CHECK(held->bytes()[0] == pattern_byte(1));
+  }
+  SECTION("invalid plan, empty plan and backend read failure")
+  {
+    REQUIRE_THROWS_AS(reader.read({{8194, 2}}, {1, 4}), std::out_of_range);
+    REQUIRE_THROWS_AS(reader.read({}, {0, 4}), std::invalid_argument);
+    auto empty = reader.read({}, {1, 4});
+    CHECK_FALSE(take(empty));
+    std::filesystem::resize_file(disk.path(), 0);
+    auto failed = reader.read({{4096, 8}}, {1, 4});
+    CHECK_THROWS(stdexec::sync_wait(failed.next()));
+  }
 }
