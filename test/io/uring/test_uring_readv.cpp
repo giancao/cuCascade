@@ -31,6 +31,8 @@
 
 #include <catch2/catch_all.hpp>
 #include <fcntl.h>
+#include <cucascade/io/local_read.hpp>
+
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <poll.h>
@@ -179,7 +181,7 @@ class spp_reactor {
     std::size_t slices_per_pass,
     std::size_t low_service_interval = cucascade::io::uring::config{}.low_service_interval)
     : _mr{0, _upstream, capacity, capacity, block_size, 64, 0},
-      _reactor{std::make_shared<uring_reactor::reactor_context>(
+      _reactor{cucascade::io::uring::make_reactor_context(
                  config_for(slices_per_pass, low_service_interval), &_mr),
                ""}
   {
@@ -266,7 +268,7 @@ class worker_plug {
   [[nodiscard]] std::shared_ptr<prepared_io_completion> completion() const
   {
     return std::make_shared<prepared_io_completion>(
-      [state = _state](std::span<cached_chunk* const>, bool) noexcept {
+      [state = _state](std::span<cucascade::io::fragment_handle const>, bool) noexcept {
         state->entered.fetch_add(1);
         auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         while (!state->released.load() && std::chrono::steady_clock::now() < deadline) {
@@ -486,17 +488,17 @@ TEST_CASE("io_uring cache callback precedes its coordinator credit", "[io][uring
   bool callback_success      = false;
   cached_chunk* observed     = nullptr;
   auto completion            = std::make_shared<prepared_io_completion>(
-    [&](std::span<cached_chunk* const> chunks, bool success) noexcept {
+    [&](std::span<cucascade::io::fragment_handle const> chunks, bool success) noexcept {
       ++callback_count;
       credits_seen     = coordinator->tasks_remaining();
       callback_success = success;
-      if (chunks.size() == 1) observed = chunks.front();
+      if (chunks.size() == 1) observed = cucascade::io::cache::chunk_of(chunks.front());
     });
 
   auto op                 = std::make_unique<uring_io_op>();
   op->request.coordinator = coordinator;
   op->request.on_complete = completion;
-  op->request.completion_chunks.push_back(&chunk);
+  op->request.completion_handles.push_back(&chunk);
 
   op->request.finish_success();
   op->request.finish_success();
@@ -521,11 +523,11 @@ TEST_CASE("io_uring physical expansion publishes cache fragments independently",
   bool callbacks_valid        = true;
 
   auto completion = std::make_shared<prepared_io_completion>(
-    [&](std::span<cached_chunk* const> chunks, bool success) noexcept {
+    [&](std::span<cucascade::io::fragment_handle const> chunks, bool success) noexcept {
       callbacks_valid =
         callbacks_valid && success && chunks.size() == 1 && published_count < published.size();
       if (chunks.size() == 1 && published_count < published.size()) {
-        published[published_count++] = chunks.front();
+        published[published_count++] = cucascade::io::cache::chunk_of(chunks.front());
       }
     });
 
@@ -533,7 +535,7 @@ TEST_CASE("io_uring physical expansion publishes cache fragments independently",
     auto op                 = std::make_unique<uring_io_op>();
     op->request.coordinator = coordinator;
     op->request.on_complete = completion;
-    op->request.completion_chunks.push_back(chunk);
+    op->request.completion_handles.push_back(chunk);
     return op;
   };
 
@@ -558,13 +560,14 @@ TEST_CASE("io_uring CUDA-stage failure may publish valid host data before error"
   auto future      = coordinator->get_future();
   bool host_valid  = false;
 
-  auto completion = std::make_shared<prepared_io_completion>(
-    [&](std::span<cached_chunk* const>, bool success) noexcept { host_valid = success; });
+  auto completion =
+    std::make_shared<prepared_io_completion>([&](std::span<cucascade::io::fragment_handle const>,
+                                                 bool success) noexcept { host_valid = success; });
 
   auto op                 = std::make_unique<uring_io_op>();
   op->request.coordinator = coordinator;
   op->request.on_complete = completion;
-  op->request.finish_error(cudaErrorInvalidValue, true);
+  op->request.finish_error(CUDA_ERROR_INVALID_VALUE, true);
 
   CHECK(host_valid);
   CHECK_THROWS(std::move(future).get());
@@ -656,7 +659,7 @@ TEST_CASE("io_uring staging reservation follows the byte budget, not the slot ca
   cucascade::memory::fixed_size_host_memory_resource mr{
     0, upstream, capacity, capacity, block_size, 4, 0};
 
-  auto ctx = std::make_shared<uring_reactor::reactor_context>(cucascade::io::uring::config{}, &mr);
+  auto ctx = cucascade::io::uring::make_reactor_context(cucascade::io::uring::config{}, &mr);
   uring_reactor reactor{ctx, ""};
 
   REQUIRE_NOTHROW(reactor.start());
@@ -674,7 +677,7 @@ TEST_CASE("io_uring staging failure names the reactor and the requested bytes", 
   cucascade::memory::fixed_size_host_memory_resource mr{
     0, upstream, 1UL << 20, 1UL << 20, block_size, 1, 0};
 
-  auto ctx = std::make_shared<uring_reactor::reactor_context>(cucascade::io::uring::config{}, &mr);
+  auto ctx = cucascade::io::uring::make_reactor_context(cucascade::io::uring::config{}, &mr);
   uring_reactor reactor{ctx, ""};
 
   REQUIRE_THROWS_WITH(
@@ -729,7 +732,7 @@ TEST_CASE("io_uring blocked by seccomp fails start() with an actionable error", 
   cucascade::memory::numa_region_pinned_host_memory_resource upstream{0};
   cucascade::memory::fixed_size_host_memory_resource mr{
     0, upstream, 128UL << 20, 128UL << 20, block_size, 4, 0};
-  auto ctx = std::make_shared<uring_reactor::reactor_context>(cucascade::io::uring::config{}, &mr);
+  auto ctx = cucascade::io::uring::make_reactor_context(cucascade::io::uring::config{}, &mr);
 
   bool filtered = false;
   std::string error;
@@ -780,8 +783,7 @@ TEST_CASE("io_uring cancels rejected work outside the enqueue lock", "[io][uring
       cucascade::memory::fixed_size_host_memory_resource mr{
         0, upstream, capacity, capacity, block_size, 4, 0};
 
-      auto ctx =
-        std::make_shared<uring_reactor::reactor_context>(cucascade::io::uring::config{}, &mr);
+      auto ctx = cucascade::io::uring::make_reactor_context(cucascade::io::uring::config{}, &mr);
       uring_reactor reactor{ctx, ""};
       reactor.start();
       reactor.shutdown();
@@ -800,7 +802,7 @@ TEST_CASE("io_uring cancels rejected work outside the enqueue lock", "[io][uring
       };
 
       auto reenter = std::make_shared<prepared_io_completion>(
-        [&](std::span<cached_chunk* const>, bool) noexcept {
+        [&](std::span<cucascade::io::fragment_handle const>, bool) noexcept {
           *inner_canceled = canceled(submit(nullptr));
         });
 
@@ -1366,7 +1368,7 @@ class ioctx_staging {
 
   explicit ioctx_staging(std::size_t n_reactors, cucascade::io::uring::config cfg = {})
     : _mr{0, _upstream, n_reactors * (128UL << 20), n_reactors * (128UL << 20), block_size, 64, 0},
-      _ctx{std::make_shared<uring_reactor::reactor_context>(cfg, &_mr)}
+      _ctx{cucascade::io::uring::make_reactor_context(cfg, &_mr)}
   {
   }
 
@@ -1408,7 +1410,8 @@ TEST_CASE("io_uring ioctx reads a range-batched host read end to end",
     ioctx_staging staging{n_reactors};
     uring_ioctx ioctx{n_reactors, staging.context()};
     ioctx.start();
-    REQUIRE(ioctx.range_batch_slices() == 8);
+    REQUIRE(dynamic_cast<kvikio::io::uring::uring_engine&>(ioctx.engine()).range_batch_slices() ==
+            8);
 
     std::vector<cucascade::io::slice> slices;
     for (auto const& r : ranges) {
@@ -1967,4 +1970,126 @@ TEST_CASE("io_uring device reads order after the caller's default streams", "[io
   CHECK(wrong == 0);
   REQUIRE(cudaFree(destination) == cudaSuccess);
   ioctx.shutdown();
+}
+
+namespace {
+using delivered_chunk = std::optional<kvikio::io::chunk_lease>;
+
+struct chunk_receiver {
+  using receiver_concept = stdexec::receiver_t;
+  std::promise<delivered_chunk>* output;
+  void set_value(delivered_chunk chunk) && noexcept { output->set_value(std::move(chunk)); }
+  void set_error(std::exception_ptr e) && noexcept { output->set_exception(e); }
+  void set_stopped() && noexcept
+  { output->set_exception(std::make_exception_ptr(std::runtime_error("stopped"))); }
+};
+
+stdexec::task<std::vector<std::uint8_t>> collect(kvikio::io::read_stream& stream)
+{
+  std::vector<std::uint8_t> result;
+  while (auto chunk = co_await stream.next()) {
+    auto data = chunk->bytes();
+    result.insert(result.end(), data.begin(), data.end());
+  }
+  co_return result;
+}
+}  // namespace
+
+TEST_CASE("cuCascade local reader delivers eager reads and bounded ordered leases",
+          "[io][uring][local_reader]")
+{
+  pattern_file disk(8195);
+  ioctx_staging staging(1);
+  uring_ioctx ctx{1, staging.context()};
+  ctx.start();
+  auto reader = cucascade::io::open_local_reader(ctx, disk.path());
+  auto take   = [](kvikio::io::read_stream& stream) -> delivered_chunk {
+    return std::get<0>(stdexec::sync_wait(stream.next()).value());
+  };
+
+  SECTION("whole file is submitted before observation and read_at clamps to EOF")
+  {
+    std::vector<std::uint8_t> data(8200, 99);
+    auto done           = reader.read(data);
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (ctx.reactor_gauges().front().requests_started == 0) {
+      REQUIRE(std::chrono::steady_clock::now() < deadline);
+      std::this_thread::yield();
+    }
+    auto n = std::get<0>(stdexec::sync_wait(std::move(done)).value());
+    REQUIRE(n == 8195);
+    for (std::size_t i = 0; i < n; ++i)
+      REQUIRE(data[i] == pattern_byte(i));
+    CHECK(data[n] == 99);
+    REQUIRE_THROWS_AS(reader.read(std::span(data).first(1)), std::length_error);
+  }
+  SECTION("partial and past EOF")
+  {
+    std::array<std::uint8_t, 8> tail{};
+    REQUIRE(std::get<0>(*stdexec::sync_wait(reader.read_at(8192, tail))) == 3);
+    CHECK(tail[2] == pattern_byte(8194));
+    CHECK(std::get<0>(*stdexec::sync_wait(reader.read_at(9999, tail))) == 0);
+  }
+  SECTION("out of order release restarts an idle reactor")
+  {
+    auto stream = reader.read({{400, 12}, {5, 3}}, {2, 4});
+    auto first  = take(stream);
+    auto second = take(stream);
+    REQUIRE(first->offset() == 400);
+    REQUIRE(second->offset() == 404);
+    auto* recycled = second->bytes().data();
+    std::promise<delivered_chunk> pending;
+    auto result = pending.get_future();
+    auto op     = stdexec::connect(stream.next(), chunk_receiver{&pending});
+    stdexec::start(op);
+    CHECK(result.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+    CHECK_THROWS_AS(stdexec::sync_wait(stream.next()), std::logic_error);
+    second.reset();
+    REQUIRE(result.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    auto third = result.get();
+    REQUIRE(third->offset() == 408);
+    CHECK(third->bytes().data() == recycled);
+    CHECK(third->bytes()[3] == pattern_byte(411));
+    CHECK(first->bytes()[3] == pattern_byte(403));
+    third.reset();
+    auto last = take(stream);
+    REQUIRE(last->offset() == 5);
+    CHECK(last->bytes().size() == 3);
+    CHECK_FALSE(take(stream));
+  }
+  SECTION("coroutine consumes multiple revolutions including short chunks")
+  {
+    auto stream = reader.read({{55, 0}, {4000, 4097}, {12, 98}}, {2, 511});
+    auto bytes  = std::get<0>(stdexec::sync_wait(collect(stream)).value());
+    REQUIRE(bytes.size() == 4195);
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+      REQUIRE(bytes[i] == pattern_byte(i < 4097 ? 4000 + i : 12 + (i - 4097)));
+    }
+  }
+  SECTION("close stops next and an outstanding lease survives the stream")
+  {
+    delivered_chunk held;
+    {
+      auto stream = reader.read({{1, 20}}, {1, 4});
+      held        = take(stream);
+      std::promise<delivered_chunk> pending;
+      auto result = pending.get_future();
+      auto op     = stdexec::connect(stream.next(), chunk_receiver{&pending});
+      stdexec::start(op);
+      stream.close();
+      REQUIRE_THROWS_WITH(result.get(), "stopped");
+      CHECK_FALSE(stdexec::sync_wait(stream.next()));
+    }
+    CHECK(held->bytes()[0] == pattern_byte(1));
+  }
+  SECTION("invalid plan, empty plan and backend read failure")
+  {
+    REQUIRE_THROWS_AS(reader.read({{8194, 2}}, {1, 4}), std::out_of_range);
+    REQUIRE_THROWS_AS(reader.read({}, {0, 4}), std::invalid_argument);
+    auto empty = reader.read({}, {1, 4});
+    CHECK_FALSE(take(empty));
+    std::filesystem::resize_file(disk.path(), 0);
+    auto failed = reader.read({{4096, 8}}, {1, 4});
+    CHECK_THROWS(stdexec::sync_wait(failed.next()));
+  }
 }
