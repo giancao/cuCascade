@@ -1,0 +1,86 @@
+# =============================================================================
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved. SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may not
+# use this file except in compliance with the License. You may obtain a copy of
+# the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations under
+# the License.
+# =============================================================================
+
+# KvikIO from the kvikio submodule, for the host reads of local files
+# (src/io/uring/kvikio_host_reads.cpp). It is built in its own CMake project as
+# a static library whose namespace is renamed at compile time, so it never meets
+# the libkvikio.so that libcudf loads: the two copies share no symbol name, and
+# no kvikio::kvikio target appears in this project for libcudf's or libcuvs's
+# package configuration to collide with.
+#
+# Defines cucascade_kvikio, a link-only imported target, and
+# CUCASCADE_KVIKIO_INCLUDE_DIR / CUCASCADE_KVIKIO_DEFINITION for the one source
+# that includes KvikIO's headers.
+
+include(ExternalProject)
+
+set(CUCASCADE_KVIKIO_SOURCE_DIR "${PROJECT_SOURCE_DIR}/kvikio/cpp")
+if(NOT EXISTS "${CUCASCADE_KVIKIO_SOURCE_DIR}/CMakeLists.txt")
+  message(
+    FATAL_ERROR
+      "CUCASCADE_KVIKIO_HOST_READS needs the kvikio submodule: git submodule update --init kvikio"
+  )
+endif()
+
+set(CUCASCADE_KVIKIO_DEFINITION "kvikio=cucascade_kvikio")
+set(_kvikio_prefix "${CMAKE_BINARY_DIR}/kvikio-private")
+set(CUCASCADE_KVIKIO_INCLUDE_DIR "${_kvikio_prefix}/include")
+set(_kvikio_archive "${_kvikio_prefix}/lib/libkvikio.a")
+
+if(CMAKE_BUILD_TYPE)
+  set(_kvikio_build_type "${CMAKE_BUILD_TYPE}")
+else()
+  set(_kvikio_build_type Release)
+endif()
+
+ExternalProject_Add(
+  cucascade_kvikio_build
+  SOURCE_DIR "${CUCASCADE_KVIKIO_SOURCE_DIR}"
+  BINARY_DIR "${CMAKE_BINARY_DIR}/kvikio-private-build"
+  INSTALL_DIR "${_kvikio_prefix}"
+  CMAKE_ARGS
+    -DCMAKE_BUILD_TYPE=${_kvikio_build_type}
+    -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
+    -DCMAKE_INSTALL_LIBDIR=lib
+    "-DCMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH}"
+    -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
+    -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+    "-DCMAKE_CXX_FLAGS=${CMAKE_CXX_FLAGS} -D${CUCASCADE_KVIKIO_DEFINITION}"
+    -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+    -DBUILD_SHARED_LIBS=OFF
+    -DKvikIO_BUILD_TESTS=OFF
+    -DKvikIO_BUILD_BENCHMARKS=OFF
+    -DKvikIO_BUILD_EXAMPLES=OFF
+    -DKvikIO_BUILD_NSYS_PLUGIN=OFF
+    -DKvikIO_REMOTE_SUPPORT=OFF
+    -DKvikIO_URING_SUPPORT=ON
+  BUILD_BYPRODUCTS "${_kvikio_archive}"
+  USES_TERMINAL_CONFIGURE ON
+  USES_TERMINAL_BUILD ON)
+
+# The imported target's include directory must exist at configure time.
+file(MAKE_DIRECTORY "${CUCASCADE_KVIKIO_INCLUDE_DIR}")
+
+add_library(cucascade_kvikio STATIC IMPORTED GLOBAL)
+set_target_properties(
+  cucascade_kvikio
+  PROPERTIES
+    IMPORTED_LOCATION "${_kvikio_archive}"
+    INTERFACE_LINK_LIBRARIES
+    "PkgConfig::LIBURING;rapids_logger::rapids_logger;Threads::Threads;${CMAKE_DL_LIBS}"
+)
+add_dependencies(cucascade_kvikio cucascade_kvikio_build)
