@@ -22,11 +22,15 @@
 #include <cucascade/io/uring/uring_reactor.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace cucascade::io::uring {
+
+class kvikio_host_reads;
 
 // ---------------------------------------------------------------------------
 // uring_ioctx
@@ -74,6 +78,27 @@ class uring_ioctx : public templated_ioctx<uring_reactor> {
   void start() override;
   void shutdown() noexcept override;
 
+  /**
+   * @brief Serve the host reads of the files this context opens afterwards through KvikIO's
+   * low-level API, with @p n_reactors io_uring reactors of its own. Reads into device memory,
+   * writes and flushes stay on this context's reactors.
+   *
+   * Call before the first open. @return false when cuCascade was built without KvikIO
+   * (CUCASCADE_KVIKIO_HOST_READS).
+   * @throws std::system_error when KvikIO cannot create its context.
+   */
+  bool use_kvikio_host_reads(std::size_t n_reactors);
+
+  std::shared_ptr<io_object> create_io_object(std::string path) override;
+
+  std::size_t host_read_io(io_object const& object,
+                           std::size_t offset,
+                           std::size_t size,
+                           std::uint8_t* destination) override;
+
+  exec::semi_future<std::size_t> mixed_readv_async_io(
+    io_object const& object, std::vector<prepared_io_slice>&& input_slices) noexcept override;
+
   /// One gauge snapshot per reactor, in reactor order.  Each call restarts the
   /// reactors' max-inflight and queue-delay windows.  Nothing samples them in
   /// the background; callers that want them poll this.
@@ -97,6 +122,8 @@ class uring_ioctx : public templated_ioctx<uring_reactor> {
   /// Guards starting the writers of a per-GPU pool against @ref start and @ref shutdown.
   std::mutex _writers_mutex;
   bool _accepts_writes{false};  ///< Started and not shut down.
+  /// Host reads through KvikIO (see use_kvikio_host_reads); null when not used.
+  std::shared_ptr<kvikio_host_reads> _kvikio;
 };
 
 }  // namespace cucascade::io::uring

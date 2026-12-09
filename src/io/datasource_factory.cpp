@@ -142,14 +142,20 @@ factory_type make_uring_ioctx_factory(
       }
       // With GPUs: the read reactors spread over the GPUs, plus a write reactor
       // each, placed on the GPU's NUMA node.
+      std::shared_ptr<uring::uring_ioctx> io_ctx;
       if (auto const groups = uring_device_groups(reservation_manager, config.uring, host_mr);
           !groups.empty()) {
         auto const readers = std::max<std::size_t>(1, config.uring_n_reactors / groups.size());
-        return std::make_shared<uring::uring_ioctx>(groups, readers);
+        io_ctx             = std::make_shared<uring::uring_ioctx>(groups, readers);
+      } else {
+        // One reactor_context shares config and the pinned staging resource.
+        auto ctx = std::make_shared<uring::uring_reactor::reactor_context>(config.uring, host_mr);
+        io_ctx   = std::make_shared<uring::uring_ioctx>(config.uring_n_reactors, std::move(ctx));
       }
-      // One reactor_context shares config and the pinned staging resource.
-      auto ctx = std::make_shared<uring::uring_reactor::reactor_context>(config.uring, host_mr);
-      return std::make_shared<uring::uring_ioctx>(config.uring_n_reactors, std::move(ctx));
+      // Host reads of local files go through KvikIO, with as many reactors as the local reads
+      // have here; device reads and writes stay on this context's reactors.
+      io_ctx->use_kvikio_host_reads(config.uring_n_reactors);
+      return io_ctx;
     } catch (const std::exception& e) {
       CUCASCADE_LOG_ERROR("make_uring_ioctx_factory: construction failed: {}", e.what());
       return nullptr;

@@ -41,6 +41,11 @@ option(
   ON)
 
 option(
+  CUCASCADE_KVIKIO_HOST_READS
+  "Serve the host reads of local files of the io_uring context through KvikIO (kvikio submodule, a private static build)"
+  ON)
+
+option(
   CUCASCADE_BUILD_S3_BENCHMARK
   "Build the S3 parquet benchmark (requires aws-sdk-cpp; NOT a cuCascade dependency)"
   OFF)
@@ -208,6 +213,10 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY)
     # OpenSSL: TLS for the REST transport (handshakes, the user-space record
     # layer's AES-GCM and key schedule) and SigV4's HMAC / SHA-256.
     find_package(OpenSSL REQUIRED)
+
+    if(CUCASCADE_KVIKIO_HOST_READS)
+      include(cmake/kvikio_private.cmake)
+    endif()
 
     # cuFile / GPUDirect Storage — the cufile reactor dlopen()s libcufile at run
     # time and needs only cufile.h to build (it ships with the CUDA toolkit;
@@ -484,6 +493,13 @@ if(CUCASCADE_BUILD_IO)
   set_target_properties(
     cucascade_io_objects PROPERTIES CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE
                                                        ON)
+
+  if(CUCASCADE_KVIKIO_HOST_READS)
+    target_compile_definitions(cucascade_io_objects
+                               PRIVATE CUCASCADE_KVIKIO_HOST_READS)
+    # KvikIO's headers are installed by its build.
+    add_dependencies(cucascade_io_objects cucascade_kvikio_build)
+  endif()
 endif()
 
 target_include_directories(cucascade_topology_discovery_objects
@@ -584,6 +600,16 @@ if(CUCASCADE_BUILD_STATIC_LIBS)
       target_link_libraries(
         cucascade_io_static PUBLIC ${CUCASCADE_IO_LINK_LIBS} cucascade_static
                                    cucascade_io_thirdparty)
+      if(CUCASCADE_KVIKIO_HOST_READS)
+        # The private KvikIO archive goes into the final link of the consumer,
+        # which keeps its symbols out of a shared library it builds (only in the
+        # build tree: the archive is not installed).
+        target_link_libraries(cucascade_io_static
+                              PUBLIC $<BUILD_INTERFACE:cucascade_kvikio>)
+        target_link_options(
+          cucascade_io_static INTERFACE
+          $<BUILD_INTERFACE:LINKER:--exclude-libs,libkvikio.a>)
+      endif()
       target_compile_features(cucascade_io_static PUBLIC cxx_std_20)
 
       set_target_properties(
@@ -665,6 +691,12 @@ if(CUCASCADE_BUILD_SHARED_LIBS)
       target_link_libraries(
         cucascade_io_shared PUBLIC ${CUCASCADE_IO_LINK_LIBS} cucascade_shared
                                    cucascade_io_thirdparty)
+      if(CUCASCADE_KVIKIO_HOST_READS)
+        target_link_libraries(cucascade_io_shared
+                              PRIVATE $<BUILD_INTERFACE:cucascade_kvikio>)
+        target_link_options(cucascade_io_shared PRIVATE
+                            "LINKER:--exclude-libs,libkvikio.a")
+      endif()
       target_compile_features(cucascade_io_shared PUBLIC cxx_std_20)
 
       set_target_properties(cucascade_io_shared PROPERTIES OUTPUT_NAME

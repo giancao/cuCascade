@@ -19,6 +19,10 @@
 #include <cucascade/io/uring/uring_ioctx.hpp>
 #include <cucascade/io/uring/uring_reactor.hpp>
 
+#ifdef CUCASCADE_KVIKIO_HOST_READS
+#include "io/uring/kvikio_host_reads.hpp"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -79,6 +83,67 @@ uring_ioctx::uring_ioctx(std::vector<device_group> const& groups, std::size_t re
   }
 }
 
+#ifdef CUCASCADE_KVIKIO_HOST_READS
+bool uring_ioctx::use_kvikio_host_reads(std::size_t n_reactors)
+{
+  _kvikio = std::make_shared<kvikio_host_reads>(n_reactors, staging_block_size());
+  return true;
+}
+
+std::shared_ptr<io_object> uring_ioctx::create_io_object(std::string path)
+{
+  auto object = uring_reactor::create_io_object(std::move(path));
+  if (_kvikio != nullptr) { object = _kvikio->open(std::move(object)); }
+  return std::shared_ptr<io_object>(std::move(object));
+}
+
+std::size_t uring_ioctx::host_read_io(io_object const& object,
+                                      std::size_t offset,
+                                      std::size_t size,
+                                      std::uint8_t* destination)
+{
+  if (_kvikio != nullptr && kvikio_host_reads::serves(object)) {
+    return _kvikio->read(object, offset, size, destination);
+  }
+  return templated_ioctx<uring_reactor>::host_read_io(object, offset, size, destination);
+}
+
+exec::semi_future<std::size_t> uring_ioctx::mixed_readv_async_io(
+  io_object const& object, std::vector<prepared_io_slice>&& input_slices) noexcept
+{
+  // Only reads into host memory move to KvikIO in this step; one device slice keeps the whole
+  // request on the reactors here.
+  if (_kvikio != nullptr && kvikio_host_reads::serves(object) &&
+      std::all_of(input_slices.begin(), input_slices.end(), [](auto const& slice) {
+        return slice.is_host_request() && !slice.is_write() && !slice.is_flush();
+      })) {
+    return _kvikio->readv(object, std::move(input_slices));
+  }
+  return templated_ioctx<uring_reactor>::mixed_readv_async_io(object, std::move(input_slices));
+}
+#else
+bool uring_ioctx::use_kvikio_host_reads(std::size_t) { return false; }
+
+std::shared_ptr<io_object> uring_ioctx::create_io_object(std::string path)
+{
+  return templated_ioctx<uring_reactor>::create_io_object(std::move(path));
+}
+
+std::size_t uring_ioctx::host_read_io(io_object const& object,
+                                      std::size_t offset,
+                                      std::size_t size,
+                                      std::uint8_t* destination)
+{
+  return templated_ioctx<uring_reactor>::host_read_io(object, offset, size, destination);
+}
+
+exec::semi_future<std::size_t> uring_ioctx::mixed_readv_async_io(
+  io_object const& object, std::vector<prepared_io_slice>&& input_slices) noexcept
+{
+  return templated_ioctx<uring_reactor>::mixed_readv_async_io(object, std::move(input_slices));
+}
+#endif
+
 void uring_ioctx::start()
 {
   if (_devices.empty()) {
@@ -100,6 +165,9 @@ void uring_ioctx::shutdown() noexcept
     std::lock_guard const lock(_writers_mutex);
     _accepts_writes = false;
   }
+#ifdef CUCASCADE_KVIKIO_HOST_READS
+  if (_kvikio != nullptr) { _kvikio->shutdown(); }
+#endif
   templated_ioctx<uring_reactor>::shutdown();
 }
 

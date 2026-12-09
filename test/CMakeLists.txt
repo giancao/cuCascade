@@ -197,6 +197,10 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)
               cudf/test_dispose_eviction.cpp
               cudf/test_explicit_eviction.cpp
               cudf/test_write_cache_invalidation.cpp)
+    if(CUCASCADE_KVIKIO_HOST_READS)
+      target_sources(cucascade_cudf_tests
+                     PRIVATE cudf/test_kvikio_host_reads.cpp)
+    endif()
   endif()
 
   set_target_properties(cucascade_cudf_tests
