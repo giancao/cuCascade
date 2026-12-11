@@ -28,7 +28,9 @@
 
 include(ExternalProject)
 
-set(CUCASCADE_KVIKIO_SOURCE_DIR "${PROJECT_SOURCE_DIR}/kvikio/cpp")
+set(CUCASCADE_KVIKIO_SOURCE_DIR
+    "${PROJECT_SOURCE_DIR}/kvikio/cpp"
+    CACHE PATH "Path to KvikIO cpp/ source tree")
 if(NOT EXISTS "${CUCASCADE_KVIKIO_SOURCE_DIR}/CMakeLists.txt")
   message(
     FATAL_ERROR
@@ -67,7 +69,7 @@ ExternalProject_Add(
     -DKvikIO_BUILD_EXAMPLES=OFF
     -DKvikIO_BUILD_NSYS_PLUGIN=OFF
     -DKvikIO_REMOTE_SUPPORT=OFF
-    -DKvikIO_URING_SUPPORT=ON
+    -DKvikIO_IO_URING_SUPPORT=ON
   BUILD_BYPRODUCTS "${_kvikio_archive}"
   USES_TERMINAL_CONFIGURE ON
   USES_TERMINAL_BUILD ON)

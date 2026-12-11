@@ -31,6 +31,7 @@
 #include <stdexec/execution.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <exception>
@@ -106,15 +107,15 @@ void forward_kvikio_logs() noexcept
 /// A local file opened by the context's reactors and by KvikIO.
 class kvikio_object final : public local_io_object {
  public:
-  kvikio_object(local_io_object&& file, kx::io_object handle)
+  kvikio_object(local_io_object&& file, kx::IoObject handle)
     : local_io_object(std::move(file)), _handle(std::move(handle))
   {
   }
 
-  [[nodiscard]] kx::io_object const& handle() const noexcept { return _handle; }
+  [[nodiscard]] kx::IoObject const& handle() const noexcept { return _handle; }
 
  private:
-  kx::io_object _handle;
+  kx::IoObject _handle;
 };
 
 [[nodiscard]] kvikio_object const& as_kvikio(io_object const& object)
@@ -126,10 +127,10 @@ class kvikio_object final : public local_io_object {
   return *file;
 }
 
-[[nodiscard]] kx::io_priority to_kvikio_priority(io_priority priority) noexcept
+[[nodiscard]] kx::IoPriority to_kvikio_priority(io_priority priority) noexcept
 {
-  return resolve_priority(priority, io_priority::high) == io_priority::low ? kx::io_priority::low
-                                                                           : kx::io_priority::high;
+  return resolve_priority(priority, io_priority::high) == io_priority::low ? kx::IoPriority::LOW
+                                                                           : kx::IoPriority::HIGH;
 }
 
 /// Constructs what @p make returns in place, for an operation state, which cannot be moved.
@@ -144,17 +145,7 @@ in_place_from(Make) -> in_place_from<Make>;
 
 struct readv_job;
 
-/// Receives the next ready record of a job's batch.
-struct record_receiver {
-  using receiver_concept = stdexec::receiver_t;
-  readv_job* job;
-
-  void set_value(std::optional<kx::fragment_ready> record) && noexcept;
-  void set_error(std::exception_ptr error) && noexcept;
-  void set_stopped() && noexcept;
-};
-
-/// Receives the terminal state of a job's batch (when no slice wants per-chunk completions).
+/// Receives the terminal state of a job's batch.
 struct done_receiver {
   using receiver_concept = stdexec::receiver_t;
   readv_job* job;
@@ -165,10 +156,11 @@ struct done_receiver {
 };
 
 /**
- * One readv: the caller's slices (their completions), the KvikIO batch built from them and the
- * caller's promise. A record's id indexes `targets`: a contiguous slice, or one cache chunk.
+ * One readv: the caller's slices (their completions), the KvikIO batch built from them, the
+ * in-place sender operation state, and the caller's promise. A ReadyChunk's id indexes `targets`: a
+ * contiguous slice, or one cache chunk.
  *
- * It owns itself from submission (`self`) until `finish`, which may destroy it while the operation
+ * It owns itself from `start()` (`self`) until `finish`, which may destroy it while the operation
  * that completed is still on the stack: KvikIO does not touch a waiter after notifying it, and
  * nothing here touches the job after `finish`.
  */
@@ -180,22 +172,14 @@ struct readv_job {
   };
 
   std::vector<prepared_io_slice> slices;
-  std::vector<kx::batch_slice> batch;
-  std::vector<kx::host_fragment> fragments;
+  std::vector<kx::ReadSlice> batch;
+  std::vector<kx::HostChunk> chunks;
   std::vector<target> targets;
   std::size_t bytes{0};
   bool report{false};
-  kx::read_batch reads;
   exec::promise<std::size_t> promise;
   std::shared_ptr<readv_job> self;
-
-  // One operation at a time takes the next record; it is reused, so a record costs no allocation.
-  std::optional<stdexec::connect_result_t<kx::fragment_sender, record_receiver>> next_op;
-  std::optional<stdexec::connect_result_t<kx::bytes_sender, done_receiver>> done_op;
-  // A record that arrives inside start() asks pump's loop for the next one instead of recursing.
-  std::mutex mutex;
-  bool starting{false};
-  bool again{false};
+  std::optional<stdexec::connect_result_t<kx::BytesSender, done_receiver>> op;
 
   void complete(target& t, bool success) noexcept
   {
@@ -207,6 +191,41 @@ struct readv_job {
     } else {
       (*slice.on_complete)(std::span<cache::cached_chunk* const>{}, success);
     }
+  }
+
+  static void on_chunk_ready(std::span<kx::ReadyChunk const> ready, void* user) noexcept
+  {
+    auto* job                       = static_cast<readv_job*>(user);
+    constexpr std::size_t max_batch = 32;
+    std::array<cache::cached_chunk*, max_batch> cached{};
+    std::size_t cached_count = 0;
+    std::size_t cached_slice = 0;
+    auto flush_cached        = [&]() noexcept {
+      if (cached_count == 0) return;
+      auto& slice = job->slices[cached_slice];
+      if (slice.on_complete != nullptr) {
+        (*slice.on_complete)(std::span<cache::cached_chunk* const>{cached.data(), cached_count},
+                             true);
+      }
+      cached_count = 0;
+    };
+    for (auto const& chunk : ready) {
+      auto const idx = static_cast<std::size_t>(chunk.id);
+      if (idx >= job->targets.size()) continue;
+      auto& target = job->targets[idx];
+      if (target.chunk == nullptr) {
+        flush_cached();
+        job->complete(target, true);
+        continue;
+      }
+      target.reported = true;
+      if (cached_count != 0 && (target.slice != cached_slice || cached_count == max_batch)) {
+        flush_cached();
+      }
+      cached_slice           = target.slice;
+      cached[cached_count++] = target.chunk;
+    }
+    flush_cached();
   }
 
   void finish(std::exception_ptr error, bool stopped) noexcept
@@ -228,58 +247,7 @@ struct readv_job {
       CUCASCADE_LOG_ERROR("kvikio host reads: cannot complete a read");
     }
   }
-
-  void on_record(std::optional<kx::fragment_ready> record) noexcept
-  {
-    if (!record.has_value()) {
-      finish(nullptr, false);
-      return;
-    }
-    if (record->id < targets.size()) { complete(targets[record->id], true); }
-    {
-      std::lock_guard lock(mutex);
-      if (starting) {
-        again = true;
-        return;
-      }
-    }
-    pump();
-  }
-
-  /// Take records until one does not arrive inside start(). Only called while no record operation
-  /// is outstanding, so `self` is set.
-  void pump() noexcept
-  {
-    auto const keep = self;
-    for (;;) {
-      {
-        std::lock_guard lock(mutex);
-        starting = true;
-        again    = false;
-      }
-      next_op.emplace(in_place_from{
-        [this] { return stdexec::connect(reads.next_ready(), record_receiver{this}); }});
-      stdexec::start(*next_op);
-      std::lock_guard lock(mutex);
-      starting = false;
-      if (!again) return;
-    }
-  }
-
-  void wait_done() noexcept
-  {
-    done_op.emplace(
-      in_place_from{[this] { return stdexec::connect(reads.completion(), done_receiver{this}); }});
-    stdexec::start(*done_op);
-  }
 };
-
-void record_receiver::set_value(std::optional<kx::fragment_ready> record) && noexcept
-{
-  job->on_record(std::move(record));
-}
-void record_receiver::set_error(std::exception_ptr error) && noexcept { job->finish(error, false); }
-void record_receiver::set_stopped() && noexcept { job->finish(nullptr, true); }
 
 void done_receiver::set_value(std::size_t) && noexcept { job->finish(nullptr, false); }
 void done_receiver::set_error(std::exception_ptr error) && noexcept { job->finish(error, false); }
@@ -290,9 +258,9 @@ void done_receiver::set_stopped() && noexcept { job->finish(nullptr, true); }
 struct kvikio_host_reads::state {
   std::size_t chunk_bytes{0};
   std::mutex mutex;
-  std::shared_ptr<kx::io_context> context;  ///< null once shut down
+  std::shared_ptr<kx::IoContext> context;  ///< null once shut down
 
-  [[nodiscard]] std::shared_ptr<kx::io_context> get()
+  [[nodiscard]] std::shared_ptr<kx::IoContext> get()
   {
     std::lock_guard lock(mutex);
     if (context == nullptr) {
@@ -307,26 +275,24 @@ kvikio_host_reads::kvikio_host_reads(std::size_t n_reactors, std::size_t chunk_b
   : _state{std::make_shared<state>()}
 {
   forward_kvikio_logs();
-  kx::io_context_options options;
-  options.transport        = kx::transport_kind::uring;
-  options.uring.n_reactors = n_reactors;
-  // Host reads stage nothing.
-  options.staging.budget_bytes = 0;
-  _state->chunk_bytes          = chunk_bytes;
-  _state->context              = std::make_shared<kx::io_context>(std::move(options));
+  kx::IoContextOptions options;
+  options.transport             = kx::TransportPolicy::IO_URING;
+  options.io_uring.num_reactors = n_reactors;
+  _state->chunk_bytes           = chunk_bytes;
+  _state->context               = std::make_shared<kx::IoContext>(std::move(options));
 }
 
 kvikio_host_reads::~kvikio_host_reads() { shutdown(); }
 
 void kvikio_host_reads::shutdown() noexcept
 {
-  std::shared_ptr<kx::io_context> context;
+  std::shared_ptr<kx::IoContext> context;
   {
     std::lock_guard lock(_state->mutex);
     context = std::move(_state->context);
   }
   // Destroying the last reference closes the context and waits for its reads; a read in flight
-  // holds a reference until it is submitted.
+  // holds a reference until it is started.
 }
 
 bool kvikio_host_reads::serves(io_object const& object) noexcept
@@ -359,13 +325,16 @@ std::unique_ptr<local_io_object> kvikio_host_reads::open(std::unique_ptr<local_i
   if (auto* const hook = open_hook.load(std::memory_order_acquire); hook != nullptr) {
     hook(object->object_path());
   }
-  auto handle          = _state->get()->open(object->object_path());
-  auto const mine      = object->identity();
-  auto const theirs    = handle.identity();
-  bool const same_file = mine.kind == identity_kind::local_stat &&
-                         theirs.kind == kx::object_identity::kind_type::local_stat &&
-                         mine.device == theirs.device && mine.inode == theirs.inode &&
-                         mine.size == theirs.size && mine.ctime_ns == theirs.ctime_ns;
+  if (object->fd() < 0) {
+    throw descriptor_mismatch_error("kvikio host reads: reactor descriptor is invalid for '" +
+                                    object->object_path() + "'");
+  }
+  auto const context     = _state->get();
+  auto handle            = context->open(object->object_path());
+  auto const anchored    = context->open("/proc/self/fd/" + std::to_string(object->fd()));
+  auto const handle_id   = handle.identity();
+  auto const anchored_id = anchored.identity();
+  bool const same_file   = !handle_id.empty() && handle_id == anchored_id;
   if (!same_file) {
     throw descriptor_mismatch_error("kvikio host reads: '" + object->object_path() +
                                     "' changed between the reactor's open and KvikIO's");
@@ -386,7 +355,7 @@ std::size_t kvikio_host_reads::read(io_object const& object,
   auto const context = _state->get();
   served_reads.fetch_add(1, std::memory_order_relaxed);
   auto result =
-    stdexec::sync_wait(context->read(file.handle(), kx::file_range{offset, size}, destination));
+    stdexec::sync_wait(context->read(file.handle(), kx::ReadSlice{{offset, size}, destination}));
   if (!result.has_value()) { std::rethrow_exception(cancelled("kvikio host reads: cancelled")); }
   return std::get<0>(*result);
 }
@@ -426,8 +395,9 @@ exec::semi_future<std::size_t> kvikio_host_reads::readv(
 
     // A contiguous slice is one KvikIO slice. A cache slice reads the fill span of each chunk (as
     // the reactors plan it), clipped to the object; chunks whose spans follow each other form one
-    // KvikIO slice of fragments. A chunk whose span starts at the end reads nothing and is done.
-    job->fragments.reserve(chunks);
+    // KvikIO slice of scatter chunks. A chunk whose span starts at the end reads nothing and is
+    // done.
+    job->chunks.reserve(chunks);
     job->targets.reserve(job->slices.size() + chunks);
     std::vector<std::size_t> done_at_once;
     for (std::size_t index = 0; index < job->slices.size(); ++index) {
@@ -436,25 +406,28 @@ exec::semi_future<std::size_t> kvikio_host_reads::readv(
         auto* const host = std::get<std::uint8_t*>(slice.h_buffer.buffer);
         if (host == nullptr) { throw std::invalid_argument("host readv destination is null"); }
         job->targets.push_back({index, nullptr});
-        job->batch.push_back(kx::batch_slice{
-          kx::file_range{slice.rng.offset, slice.rng.size}, host, {}, {}, job->targets.size() - 1});
+        job->batch.push_back(kx::ReadSlice{kx::ByteRange{slice.rng.offset, slice.rng.size},
+                                           host,
+                                           {},
+                                           nullptr,
+                                           static_cast<std::uint64_t>(job->targets.size() - 1)});
         continue;
       }
       auto const slice_chunks = slice.h_buffer.fragments();
       if (slice_chunks.empty()) {
         throw std::invalid_argument("kvikio host reads: a fragmented slice has no chunks");
       }
-      std::size_t run_first = job->fragments.size();
+      std::size_t run_first = job->chunks.size();
       std::size_t run_begin = 0;
       std::size_t run_end   = 0;
       auto close_run        = [&] {
-        if (job->fragments.size() == run_first) return;
+        if (job->chunks.size() == run_first) return;
         job->batch.push_back(
-          kx::batch_slice{kx::file_range{run_begin, run_end - run_begin},
-                          nullptr,
-                          std::span<kx::host_fragment const>{job->fragments.data() + run_first,
-                                                             job->fragments.size() - run_first}});
-        run_first = job->fragments.size();
+          kx::ReadSlice{kx::ByteRange{run_begin, run_end - run_begin},
+                        nullptr,
+                        std::span<kx::HostChunk const>{job->chunks.data() + run_first,
+                                                       job->chunks.size() - run_first}});
+        run_first = job->chunks.size();
       };
       for (auto* chunk : slice_chunks) {
         if (chunk == nullptr || chunk->data == nullptr) {
@@ -469,36 +442,40 @@ exec::semi_future<std::size_t> kvikio_host_reads::readv(
           done_at_once.push_back(id);
           continue;
         }
-        if (job->fragments.size() != run_first && begin != run_end) { close_run(); }
-        if (job->fragments.size() == run_first) { run_begin = begin; }
+        if (job->chunks.size() != run_first && begin != run_end) { close_run(); }
+        if (job->chunks.size() == run_first) { run_begin = begin; }
         run_end = end;
-        job->fragments.push_back(kx::host_fragment{
-          kx::file_range{begin, end - begin}, chunk->data + (begin - chunk->offset), id});
+        job->chunks.push_back(kx::HostChunk{kx::ByteRange{begin, end - begin},
+                                            chunk->data + (begin - chunk->offset),
+                                            static_cast<std::uint64_t>(id)});
       }
       close_run();
     }
 
-    kx::batch_read_options options;
-    options.priority         = to_kvikio_priority(job->slices.front().priority);
-    options.report_fragments = job->report;
-    auto const context       = _state->get();
-    job->reads               = context->batch_read(file.handle(), job->batch, options);
-    // Submitted: nothing below throws, so the I/O is never left running behind an error.
+    kx::ReadOptions options;
+    options.priority = to_kvikio_priority(job->slices.front().priority);
+    kx::ReadyChunkCallback on_ready{};
+    if (job->report) { on_ready = kx::ReadyChunkCallback{&readv_job::on_chunk_ready, job.get()}; }
+
+    auto const context = _state->get();
+    // Lazy sender: validates and copies slice descriptors; no I/O runs until start() below.
+    auto sender = context->batch_read(file.handle(), job->batch, options, on_ready);
+
+    // Everything below is noexcept: publish zero-byte chunks before any worker can touch `targets`,
+    // then connect and start the batch.
     served_reads.fetch_add(1, std::memory_order_relaxed);
     if (chunks != 0) { served_cache_fills.fetch_add(1, std::memory_order_relaxed); }
     for (auto const id : done_at_once) {
       job->complete(job->targets[id], true);
     }
     job->self = job;
-    if (job->report) {
-      job->pump();
-    } else {
-      job->wait_done();
-    }
+    job->op.emplace(
+      in_place_from{[&] { return stdexec::connect(std::move(sender), done_receiver{job.get()}); }});
+    stdexec::start(*job->op);
     return future;
   } catch (...) {
     auto const error = std::current_exception();
-    // Nothing was submitted: every completion reports failure.
+    // Nothing was started: every completion reports failure.
     for (auto& slice : job->slices) {
       if (slice.on_complete != nullptr) { (*slice.on_complete)(slice.h_buffer.fragments(), false); }
     }
