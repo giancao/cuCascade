@@ -291,8 +291,14 @@ void kvikio_host_reads::shutdown() noexcept
     std::lock_guard lock(_state->mutex);
     context = std::move(_state->context);
   }
-  // Destroying the last reference closes the context and waits for its reads; a read in flight
-  // holds a reference until it is started.
+  // Drain explicitly on the shutdown caller thread even if another thread temporarily holds a
+  // local `shared_ptr<kx::IoContext>` inside an in-progress `open()` or `readv()`.
+  if (context != nullptr) {
+    try {
+      std::ignore = stdexec::sync_wait(context->close());
+    } catch (...) {
+    }
+  }
 }
 
 bool kvikio_host_reads::serves(io_object const& object) noexcept
