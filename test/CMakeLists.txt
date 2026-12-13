@@ -162,6 +162,10 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
       cucascade_io_tests PRIVATE io/cufile/test_cufile_api_optional.cpp
                                  io/cufile/test_cufile_ioctx.cpp)
   endif()
+  if(CUCASCADE_KVIKIO_HOST_READS)
+    target_sources(cucascade_io_tests
+                   PRIVATE io/uring/test_kvikio_host_reads_io.cpp)
+  endif()
 
   set_target_properties(cucascade_io_tests PROPERTIES CUDA_STANDARD 20
                                                       CUDA_STANDARD_REQUIRED ON)

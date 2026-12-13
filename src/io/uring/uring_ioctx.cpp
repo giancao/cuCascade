@@ -86,7 +86,7 @@ uring_ioctx::uring_ioctx(std::vector<device_group> const& groups, std::size_t re
 #ifdef CUCASCADE_KVIKIO_HOST_READS
 bool uring_ioctx::use_kvikio_host_reads(std::size_t n_reactors)
 {
-  _kvikio = std::make_shared<kvikio_host_reads>(n_reactors, staging_block_size());
+  _kvikio = std::make_shared<kvikio_host_reads>(n_reactors, staging_block_size(), _config);
   return true;
 }
 

@@ -54,6 +54,8 @@ namespace {
 std::atomic<std::uint64_t> served_reads{0};
 std::atomic<std::uint64_t> served_cache_fills{0};
 std::atomic<void (*)(std::string const&)> open_hook{nullptr};
+std::atomic<void (*)(void*) noexcept> chunk_ready_hook{nullptr};
+std::atomic<void*> chunk_ready_hook_arg{nullptr};
 
 [[nodiscard]] std::exception_ptr cancelled(char const* what)
 {
@@ -226,6 +228,9 @@ struct readv_job {
       cached[cached_count++] = target.chunk;
     }
     flush_cached();
+    if (auto* const hook = chunk_ready_hook.load(std::memory_order_acquire); hook != nullptr) {
+      hook(chunk_ready_hook_arg.load(std::memory_order_relaxed));
+    }
   }
 
   void finish(std::exception_ptr error, bool stopped) noexcept
@@ -271,15 +276,22 @@ struct kvikio_host_reads::state {
   }
 };
 
-kvikio_host_reads::kvikio_host_reads(std::size_t n_reactors, std::size_t chunk_bytes)
+kvikio_host_reads::kvikio_host_reads(std::size_t n_reactors,
+                                     std::size_t chunk_bytes,
+                                     uring::config const& config)
   : _state{std::make_shared<state>()}
 {
   forward_kvikio_logs();
   kx::IoContextOptions options;
   options.transport             = kx::TransportPolicy::IO_URING;
   options.io_uring.num_reactors = n_reactors;
-  _state->chunk_bytes           = chunk_bytes;
-  _state->context               = std::make_shared<kx::IoContext>(std::move(options));
+  // Mirror the cache-mode-applied uring config. Note that KvikIO counts `slices_per_pass` in
+  // physical operations rather than cuCascade's logical slices.
+  options.io_uring.use_direct_io        = config.use_odirect;
+  options.io_uring.slices_per_pass      = config.slices_per_pass;
+  options.io_uring.low_service_interval = config.low_service_interval;
+  _state->chunk_bytes                   = chunk_bytes;
+  _state->context                       = std::make_shared<kx::IoContext>(std::move(options));
 }
 
 kvikio_host_reads::~kvikio_host_reads() { shutdown(); }
@@ -319,6 +331,13 @@ std::uint64_t kvikio_host_reads::cache_fills_served() noexcept
 void kvikio_host_reads::set_open_hook_for_testing(void (*hook)(std::string const& path)) noexcept
 {
   open_hook.store(hook, std::memory_order_release);
+}
+
+void kvikio_host_reads::set_chunk_ready_hook_for_testing(void (*hook)(void* arg) noexcept,
+                                                         void* arg) noexcept
+{
+  chunk_ready_hook_arg.store(arg, std::memory_order_relaxed);
+  chunk_ready_hook.store(hook, std::memory_order_release);
 }
 
 void kvikio_host_reads::log_for_testing(char const* message)
@@ -369,8 +388,11 @@ std::size_t kvikio_host_reads::read(io_object const& object,
 exec::semi_future<std::size_t> kvikio_host_reads::readv(
   io_object const& object, std::vector<prepared_io_slice>&& input) noexcept
 {
-  auto job = std::make_shared<readv_job>();
+  std::shared_ptr<readv_job> job;
+  exec::semi_future<std::size_t> future;
   try {
+    job               = std::make_shared<readv_job>();
+    future            = job->promise.get_semi_future();
     auto const& file  = as_kvikio(object);
     auto const length = file.size();
 
@@ -393,7 +415,6 @@ exec::semi_future<std::size_t> kvikio_host_reads::readv(
       job->slices.push_back(std::move(slice));
     }
     input.clear();
-    auto future = job->promise.get_semi_future();
     if (job->slices.empty()) {
       job->promise.set_value(std::size_t{0});
       return future;
@@ -451,9 +472,14 @@ exec::semi_future<std::size_t> kvikio_host_reads::readv(
         if (job->chunks.size() != run_first && begin != run_end) { close_run(); }
         if (job->chunks.size() == run_first) { run_begin = begin; }
         run_end = end;
+        // For an EOF-ending chunk, the trailing bytes up to the chunk boundary belong exclusively
+        // to this loading chunk and may be block-padded by KvikIO to stay on O_DIRECT.
+        std::size_t const capacity =
+          (end == length) ? (_state->chunk_bytes - (begin - chunk->offset)) : 0;
         job->chunks.push_back(kx::HostChunk{kx::ByteRange{begin, end - begin},
                                             chunk->data + (begin - chunk->offset),
-                                            static_cast<std::uint64_t>(id)});
+                                            static_cast<std::uint64_t>(id),
+                                            capacity});
       }
       close_run();
     }
@@ -464,7 +490,8 @@ exec::semi_future<std::size_t> kvikio_host_reads::readv(
     if (job->report) { on_ready = kx::ReadyChunkCallback{&readv_job::on_chunk_ready, job.get()}; }
 
     auto const context = _state->get();
-    // Lazy sender: validates and copies slice descriptors; no I/O runs until start() below.
+    // Lazy sender: validates and borrows `job->batch` and `job->chunks` (kept alive by `job->self`
+    // until `finish()`); no I/O runs until `start()` below.
     auto sender = context->batch_read(file.handle(), job->batch, options, on_ready);
 
     // Everything below is noexcept: publish zero-byte chunks before any worker can touch `targets`,
@@ -481,12 +508,28 @@ exec::semi_future<std::size_t> kvikio_host_reads::readv(
     return future;
   } catch (...) {
     auto const error = std::current_exception();
-    // Nothing was started: every completion reports failure.
-    for (auto& slice : job->slices) {
-      if (slice.on_complete != nullptr) { (*slice.on_complete)(slice.h_buffer.fragments(), false); }
+    // Nothing was started: every remaining completion reports failure exactly once.
+    if (job != nullptr) {
+      for (auto& slice : job->slices) {
+        if (slice.on_complete != nullptr) {
+          (*slice.on_complete)(slice.h_buffer.fragments(), false);
+          slice.on_complete.reset();
+        }
+      }
     }
     for (auto& slice : input) {
-      if (slice.on_complete != nullptr) { (*slice.on_complete)(slice.h_buffer.fragments(), false); }
+      if (slice.on_complete != nullptr) {
+        (*slice.on_complete)(slice.h_buffer.fragments(), false);
+        slice.on_complete.reset();
+      }
+    }
+    // Reuse the pre-allocated promise/future when available (zero allocations in catch).
+    if (future.valid()) {
+      try {
+        job->promise.set_exception(error);
+        return future;
+      } catch (...) {
+      }
     }
     return exec::make_semi_future<std::size_t>(exec::try_t<std::size_t>(error));
   }

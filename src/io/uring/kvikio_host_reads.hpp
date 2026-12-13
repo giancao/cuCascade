@@ -20,6 +20,7 @@
 
 #include <cucascade/exec/semi_future.hpp>
 #include <cucascade/io/types.hpp>
+#include <cucascade/io/uring/config.hpp>
 #include <cucascade/io/uring/uring_reactor.hpp>
 
 #include <cstddef>
@@ -28,7 +29,7 @@
 #include <string>
 #include <vector>
 
-// Host reads of local files through KvikIO's low-level API (kvikio::experimental::io_context),
+// Host reads of local files through KvikIO's low-level API (`kvikio::experimental::IoContext`),
 // built from the kvikio submodule as a private, renamed static library
 // (cmake/kvikio_private.cmake). No KvikIO type appears here: only kvikio_host_reads.cpp includes
 // KvikIO's headers.
@@ -43,9 +44,13 @@ namespace cucascade::io::uring {
 class kvikio_host_reads {
  public:
   /// Create the KvikIO context with @p n_reactors io_uring reactors; @p chunk_bytes is the cache
-  /// chunk size the fill spans of fragmented (cache) slices are computed with.
+  /// chunk size the fill spans of fragmented (cache) slices are computed with, and @p config
+  /// supplies `use_odirect`, `slices_per_pass`, and `low_service_interval` (note that KvikIO
+  /// interprets `slices_per_pass` in physical ops rather than logical slices).
   /// @throws std::system_error when the process may not use io_uring.
-  kvikio_host_reads(std::size_t n_reactors, std::size_t chunk_bytes);
+  kvikio_host_reads(std::size_t n_reactors,
+                    std::size_t chunk_bytes,
+                    uring::config const& config = {});
   ~kvikio_host_reads();
 
   kvikio_host_reads(kvikio_host_reads const&)            = delete;
@@ -85,6 +90,10 @@ class kvikio_host_reads {
   /// Test seam: @p hook runs in @ref open after the reactor's open and before KvikIO's, with the
   /// path (null removes it).
   static void set_open_hook_for_testing(void (*hook)(std::string const& path)) noexcept;
+  /// Test seam: @p hook runs after a ready-chunk batch has been flushed to slice completions
+  /// (null removes it).
+  static void set_chunk_ready_hook_for_testing(void (*hook)(void* arg) noexcept,
+                                               void* arg = nullptr) noexcept;
   /// Test seam: log @p message as a warning through KvikIO's logger.
   static void log_for_testing(char const* message);
 

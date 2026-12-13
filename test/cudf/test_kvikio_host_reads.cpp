@@ -34,18 +34,23 @@
 #include <cuda_runtime_api.h>
 
 #include <catch2/catch_all.hpp>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <latch>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 using cucascade::io::datasource;
@@ -64,15 +69,17 @@ namespace {
 /// A temporary file of @p bytes known bytes, removed on scope exit.
 class scratch_file {
  public:
-  explicit scratch_file(std::size_t bytes)
+  explicit scratch_file(std::size_t bytes, std::optional<char> constant_fill = std::nullopt)
     : _path((std::filesystem::temp_directory_path() /
              ("cucascade_kvikio_" + std::to_string(::getpid()) + "_" +
               std::to_string(next_id().fetch_add(1)) + ".bin"))
               .string())
   {
-    std::vector<char> data(bytes);
-    for (std::size_t i = 0; i < bytes; ++i) {
-      data[i] = static_cast<char>(byte_at(i));
+    std::vector<char> data(bytes, constant_fill.value_or(0));
+    if (!constant_fill.has_value()) {
+      for (std::size_t i = 0; i < bytes; ++i) {
+        data[i] = static_cast<char>(byte_at(i));
+      }
     }
     std::ofstream out(_path, std::ios::binary);
     out.write(data.data(), static_cast<std::streamsize>(data.size()));
@@ -288,4 +295,203 @@ TEST_CASE("KvikIO's log reaches cuCascade's sink once however many contexts exis
     if (message.find("kvikio-forwarding-probe") != std::string::npos) ++seen;
   }
   CHECK(seen == 1);
+}
+
+TEST_CASE("cache_mode::os propagates buffered reads through datasource_factory to KvikIO",
+          "[kvikio][uring][cache]")
+{
+  constexpr std::size_t bytes = 1ULL << 20;
+  scratch_file const file{bytes};
+  auto const page_size = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+
+  auto memory = identity_memory();
+  cucascade::io::io_config config;
+  config.uring_n_reactors = 1;
+  config.cache.mode       = cucascade::io::cache::cache_mode::os;
+  config.apply_cache_mode();
+  REQUIRE_FALSE(config.uring.use_odirect);
+
+  auto context = cucascade::io::make_uring_ioctx_factory(*memory)(config);
+  REQUIRE(context != nullptr);
+  context->start();
+  auto const obj = context->open_io_object(file.path());
+  REQUIRE(kvikio_host_reads::serves(*obj));
+
+  auto count_resident = [&](bool evict) -> std::ptrdiff_t {
+    int const fd = ::open(file.path().c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    if (evict) {
+      std::ignore = ::fdatasync(fd);
+      std::ignore = ::posix_fadvise(fd, 0, static_cast<off_t>(bytes), POSIX_FADV_DONTNEED);
+    }
+    void* mapped = ::mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
+    ::close(fd);
+    if (mapped == MAP_FAILED) return -1;
+    std::vector<unsigned char> vec((bytes + page_size - 1) / page_size, 0);
+    int const rc = ::mincore(mapped, bytes, vec.data());
+    ::munmap(mapped, bytes);
+    if (rc != 0) return -1;
+    std::ptrdiff_t n = 0;
+    for (unsigned char const b : vec) {
+      if ((b & 1U) != 0) ++n;
+    }
+    return n;
+  };
+
+  bool const can_probe = (count_resident(true) == 0);
+  void* raw            = nullptr;
+  REQUIRE(::posix_memalign(&raw, page_size, bytes) == 0);
+  std::unique_ptr<void, decltype(&std::free)> buf{raw, &std::free};
+
+  auto const before = kvikio_host_reads::reads_served();
+  REQUIRE(
+    std::move(context->host_read_async_io(*obj, 0, bytes, static_cast<std::uint8_t*>(buf.get())))
+      .get() == bytes);
+  CHECK(kvikio_host_reads::reads_served() == before + 1);
+  CHECK(holds_file_bytes(static_cast<std::uint8_t const*>(buf.get()), 0, bytes));
+  if (can_probe) { CHECK(count_resident(false) > 0); }
+
+  context->shutdown();
+}
+
+TEST_CASE("A2 forced reclaim and reuse of a ready host chunk stays safe while sibling chunk runs",
+          "[kvikio][uring][cache][eviction]")
+{
+  // Exercise both fs_cache::prefetch (normal & truncated-tail error) and host_read_ranges_async
+  // (demand read with memcpy) while chunk 0 is forcibly reclaimed and its pool block is reused by
+  // another file's cache fill before chunk 1 completes.
+  for (int scenario = 0; scenario < 3; ++scenario) {
+    CAPTURE(scenario);
+    auto memory = identity_memory();
+    cucascade::io::io_config config;
+    config.uring_n_reactors      = 1;
+    config.uring.slices_per_pass = 1;  // submit chunk 0 before chunk 1 on the single reactor
+    config.apply_cache_mode();
+    auto context = cucascade::io::make_uring_ioctx_factory(*memory)(config);
+    REQUIRE(context != nullptr);
+    context->start();
+    context->initialize_cache(*memory, identity_cache_config(), nullptr);
+    REQUIRE(context->uses_fs_cache());
+    auto& cache           = *context->cache();
+    auto const chunk_size = cache.chunk_size();
+
+    scratch_file const file_a{2 * chunk_size};
+    scratch_file const file_b{chunk_size, static_cast<char>(0x5A)};
+    auto const obj_a = context->open_io_object(file_a.path());
+    auto const obj_b = context->open_io_object(file_b.path());
+    REQUIRE(kvikio_host_reads::serves(*obj_a));
+    REQUIRE(kvikio_host_reads::serves(*obj_b));
+
+    if (scenario == 1) {
+      // Truncate chunk 1 so the second chunk fails with EIO after chunk 0 was reclaimed and reused.
+      std::filesystem::resize_file(file_a.path(), chunk_size);
+    }
+
+    struct PauseState {
+      std::atomic<int> hits{0};
+      std::latch chunk0_ready{1};
+      std::latch release_worker{1};
+    } pause;
+
+    auto const reset_hook = [&] { kvikio_host_reads::set_chunk_ready_hook_for_testing(nullptr); };
+    kvikio_host_reads::set_chunk_ready_hook_for_testing(
+      [](void* arg) noexcept {
+        auto& s = *static_cast<PauseState*>(arg);
+        if (s.hits.fetch_add(1, std::memory_order_acq_rel) == 0) {
+          s.chunk0_ready.count_down();
+          s.release_worker.wait();
+        }
+      },
+      &pause);
+
+    // Prepare file A's 2 chunks in fs_cache through datasource.
+    datasource ds_a{context, obj_a};
+    advise(ds_a, 2 * chunk_size);
+    REQUIRE(cache.claimed_bytes() == 2 * chunk_size);
+
+    std::atomic<int> prefetch_done{0};
+    bool prefetch_ok = false;
+    std::future<std::size_t> demand_fut;
+    std::vector<std::uint8_t> demand_dst;
+
+    if (scenario == 0 || scenario == 1) {
+      REQUIRE(ds_a.prefetch_async([&](cucascade::io::cache::prefetch_result res) noexcept {
+        prefetch_ok = res.ok;
+        prefetch_done.store(1, std::memory_order_release);
+      }) == cucascade::io::prefetch_refusal::issued);
+    } else {
+      demand_dst.assign(2 * chunk_size, 0xEE);
+      std::array<cucascade::io::slice, 1> const reqs{
+        cucascade::io::slice{0, 2 * chunk_size, demand_dst.data()}};
+      demand_fut = ds_a.host_read_ranges_async(reqs);
+    }
+
+    // Wait until chunk 0 has been published as `cached` while chunk 1 is still `loading`.
+    pause.chunk0_ready.wait();
+
+    // Capture chunk 0's buffer pointer right as forced reclaim claims it, so we can verify
+    // chunk 1 never touches the reclaimed & reused memory block while completing.
+    std::uint8_t* reclaimed_ptr = nullptr;
+    cache.set_before_reclaim_claim_for_testing([&](cucascade::io::cache::cached_chunk const& c) {
+      if (c.offset == 0 && c.data != nullptr) { reclaimed_ptr = c.data; }
+    });
+
+    // Force-reclaim chunk 0 while chunk 1 is still in flight; only chunk 0 may be reclaimed.
+    auto const reclaimed = cache.reclaim(cucascade::io::cache::reclaim_mode::forced, chunk_size);
+    cache.set_before_reclaim_claim_for_testing(nullptr);
+    CHECK(reclaimed == chunk_size);
+    CHECK(cache.claimed_bytes() == chunk_size);
+    REQUIRE(reclaimed_ptr != nullptr);
+
+    // Allocate a new chunk for file B from the pool (reusing the reclaimed block) and overwrite
+    // the reused block with sentinel 0xA5 while file A's chunk 1 is still in flight.
+    datasource ds_b{context, obj_b};
+    advise(ds_b, chunk_size);
+    REQUIRE(cache.claimed_bytes() == 2 * chunk_size);
+    std::memset(reclaimed_ptr, 0xA5, chunk_size);
+
+    // Release file A's worker so chunk 1 finishes (success or EIO) while chunk 0's former block is
+    // held by file B.
+    pause.release_worker.count_down();
+
+    if (scenario == 0 || scenario == 1) {
+      auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+      while (prefetch_done.load(std::memory_order_acquire) == 0 &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+      }
+      REQUIRE(prefetch_done.load(std::memory_order_acquire) == 1);
+      if (scenario == 0) {
+        CHECK(prefetch_ok);
+      } else {
+        CHECK_FALSE(prefetch_ok);
+      }
+    } else {
+      REQUIRE(demand_fut.get() == 2 * chunk_size);
+      CHECK(holds_file_bytes(demand_dst.data(), 0, 2 * chunk_size));
+    }
+
+    reset_hook();
+
+    // Neither KvikIO nor cuCascade may have touched the reclaimed & reused buffer.
+    CHECK(std::all_of(
+      reclaimed_ptr, reclaimed_ptr + chunk_size, [](std::uint8_t b) { return b == 0xA5; }));
+
+    // Fill and verify file B via cache (if file A had touched or rolled back the reused block,
+    // file B's data or cache state would be corrupted).
+    std::vector<std::uint8_t> out_b(chunk_size, 0);
+    REQUIRE(ds_b.host_read(0, chunk_size, out_b.data()) == chunk_size);
+    CHECK(std::all_of(out_b.begin(), out_b.end(), [](std::uint8_t b) { return b == 0x5A; }));
+
+    // Re-read file B from cache: must hit cache with 0 extra KvikIO reads.
+    auto const reads_before_hit = kvikio_host_reads::reads_served();
+    std::fill(out_b.begin(), out_b.end(), 0);
+    datasource ds_b2{context, obj_b};
+    REQUIRE(ds_b2.host_read(0, chunk_size, out_b.data()) == chunk_size);
+    CHECK(kvikio_host_reads::reads_served() == reads_before_hit);
+    CHECK(std::all_of(out_b.begin(), out_b.end(), [](std::uint8_t b) { return b == 0x5A; }));
+
+    context->shutdown();
+    context->shutdown_cache();
+  }
 }
