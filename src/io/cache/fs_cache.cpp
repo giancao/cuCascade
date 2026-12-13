@@ -113,6 +113,19 @@ struct cache_generation {
 namespace {
 using size_terminal = exec::invocable<void(exec::try_t<std::size_t>&&) &&>;
 
+/// Ensure @p vec can append @p extra elements without reallocating, growing geometrically so
+/// repeated per-slice reservations stay amortized O(N) instead of O(N^2).
+template <typename T>
+void reserve_additional(std::vector<T>& vec, std::size_t extra)
+{
+  if (extra <= vec.capacity() - vec.size()) { return; }
+  auto const needed  = vec.size() + extra;
+  auto const doubled = vec.capacity() <= std::numeric_limits<std::size_t>::max() / 2
+                         ? vec.capacity() * 2
+                         : std::numeric_limits<std::size_t>::max();
+  vec.reserve(std::max(needed, doubled));
+}
+
 [[nodiscard]] bool resident_covers(cached_chunk const& chunk,
                                    chunk_fill const& required,
                                    std::size_t chunk_size) noexcept
@@ -1371,6 +1384,8 @@ exec::semi_future<std::size_t> fs_cache::host_read_ranges_async(const io_object&
       // names into the caller's buffer by the chunk's place in the request, so it needs nothing
       // of the slice that carried it.
       std::shared_ptr<prepared_io_completion> fill_completion;
+      reserve_additional(hits, chunks.size());
+      reserve_additional(claimed, chunks.size());
 
       for (std::size_t position = 0; position < positions; ++position) {
         auto const off = first + position * _chunk_size;
@@ -1582,6 +1597,8 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
       auto const first     = (request_rng.offset / _chunk_size) * _chunk_size;
       auto const last      = ((request_rng.end() - 1) / _chunk_size) * _chunk_size;
       auto const positions = ((last - first) / _chunk_size) + 1;
+      reserve_additional(pinned, chunks.size());
+      reserve_additional(claimed, chunks.size());
 
       for (std::size_t position = 0; position < positions; ++position) {
         auto const off = first + position * _chunk_size;

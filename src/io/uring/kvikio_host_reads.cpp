@@ -530,6 +530,13 @@ exec::semi_future<std::size_t> kvikio_host_reads::readv(
         return future;
       } catch (...) {
       }
+    } else if (job != nullptr && job->promise.valid()) {
+      // Satisfy the unretrieved promise before `job` is destroyed so `~promise()` does not allocate
+      // a `broken_promise_error`.
+      try {
+        job->promise.set_exception(error);
+      } catch (...) {
+      }
     }
     return exec::make_semi_future<std::size_t>(exec::try_t<std::size_t>(error));
   }

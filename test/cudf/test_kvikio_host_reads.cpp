@@ -40,12 +40,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <latch>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -363,6 +363,59 @@ TEST_CASE("A2 forced reclaim and reuse of a ready host chunk stays safe while si
   for (int scenario = 0; scenario < 3; ++scenario) {
     CAPTURE(scenario);
     auto memory = identity_memory();
+
+    // State touched by reactor worker callbacks must outlive `context->shutdown()` on every exit
+    // path (including assertion unwinds).
+    struct PauseState {
+      std::atomic<int> hits{0};
+      std::mutex mutex;
+      std::condition_variable cv;
+      bool chunk0_ready{false};
+      bool released{false};
+
+      void on_chunk_ready() noexcept
+      {
+        auto const hit = hits.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (hit == 1) {
+          std::unique_lock lock(mutex);
+          chunk0_ready = true;
+          cv.notify_all();
+          cv.wait_for(lock, std::chrono::seconds{15}, [&] { return released; });
+          return;
+        }
+        std::lock_guard lock(mutex);
+        cv.notify_all();
+      }
+
+      [[nodiscard]] bool wait_chunk0_ready(std::chrono::seconds timeout = std::chrono::seconds{5})
+      {
+        std::unique_lock lock(mutex);
+        return cv.wait_for(lock, timeout, [&] { return chunk0_ready; });
+      }
+
+      [[nodiscard]] bool wait_hits(int target,
+                                   std::chrono::seconds timeout = std::chrono::seconds{5})
+      {
+        std::unique_lock lock(mutex);
+        return cv.wait_for(
+          lock, timeout, [&] { return hits.load(std::memory_order_acquire) >= target; });
+      }
+
+      void release() noexcept
+      {
+        {
+          std::lock_guard lock(mutex);
+          released = true;
+        }
+        cv.notify_all();
+      }
+    } pause;
+
+    std::atomic<int> prefetch_done{0};
+    bool prefetch_ok = false;
+    std::future<std::size_t> demand_fut;
+    std::vector<std::uint8_t> demand_dst;
+
     cucascade::io::io_config config;
     config.uring_n_reactors      = 1;
     config.uring.slices_per_pass = 1;  // submit chunk 0 before chunk 1 on the single reactor
@@ -372,6 +425,26 @@ TEST_CASE("A2 forced reclaim and reuse of a ready host chunk stays safe while si
     context->start();
     context->initialize_cache(*memory, identity_cache_config(), nullptr);
     REQUIRE(context->uses_fs_cache());
+
+    // Release any paused worker and drain/join all reactor threads before clearing the global
+    // chunk-ready hook (and its arg) or destroying `pause`, `prefetch_done`, or `demand_dst`.
+    struct CleanupGuard {
+      std::shared_ptr<cucascade::io::ioctx> ctx;
+      PauseState* pause_state;
+      ~CleanupGuard()
+      {
+        pause_state->release();
+        if (ctx != nullptr) {
+          ctx->shutdown();
+          if (ctx->cache() != nullptr) {
+            ctx->cache()->set_before_reclaim_claim_for_testing(nullptr);
+          }
+          ctx->shutdown_cache();
+        }
+        kvikio_host_reads::set_chunk_ready_hook_for_testing(nullptr);
+      }
+    } cleanup{context, &pause};
+
     auto& cache           = *context->cache();
     auto const chunk_size = cache.chunk_size();
 
@@ -387,32 +460,13 @@ TEST_CASE("A2 forced reclaim and reuse of a ready host chunk stays safe while si
       std::filesystem::resize_file(file_a.path(), chunk_size);
     }
 
-    struct PauseState {
-      std::atomic<int> hits{0};
-      std::latch chunk0_ready{1};
-      std::latch release_worker{1};
-    } pause;
-
-    auto const reset_hook = [&] { kvikio_host_reads::set_chunk_ready_hook_for_testing(nullptr); };
     kvikio_host_reads::set_chunk_ready_hook_for_testing(
-      [](void* arg) noexcept {
-        auto& s = *static_cast<PauseState*>(arg);
-        if (s.hits.fetch_add(1, std::memory_order_acq_rel) == 0) {
-          s.chunk0_ready.count_down();
-          s.release_worker.wait();
-        }
-      },
-      &pause);
+      [](void* arg) noexcept { static_cast<PauseState*>(arg)->on_chunk_ready(); }, &pause);
 
     // Prepare file A's 2 chunks in fs_cache through datasource.
     datasource ds_a{context, obj_a};
     advise(ds_a, 2 * chunk_size);
     REQUIRE(cache.claimed_bytes() == 2 * chunk_size);
-
-    std::atomic<int> prefetch_done{0};
-    bool prefetch_ok = false;
-    std::future<std::size_t> demand_fut;
-    std::vector<std::uint8_t> demand_dst;
 
     if (scenario == 0 || scenario == 1) {
       REQUIRE(ds_a.prefetch_async([&](cucascade::io::cache::prefetch_result res) noexcept {
@@ -427,7 +481,7 @@ TEST_CASE("A2 forced reclaim and reuse of a ready host chunk stays safe while si
     }
 
     // Wait until chunk 0 has been published as `cached` while chunk 1 is still `loading`.
-    pause.chunk0_ready.wait();
+    REQUIRE(pause.wait_chunk0_ready(std::chrono::seconds{5}));
 
     // Capture chunk 0's buffer pointer right as forced reclaim claims it, so we can verify
     // chunk 1 never touches the reclaimed & reused memory block while completing.
@@ -443,16 +497,20 @@ TEST_CASE("A2 forced reclaim and reuse of a ready host chunk stays safe while si
     CHECK(cache.claimed_bytes() == chunk_size);
     REQUIRE(reclaimed_ptr != nullptr);
 
-    // Allocate a new chunk for file B from the pool (reusing the reclaimed block) and overwrite
-    // the reused block with sentinel 0xA5 while file A's chunk 1 is still in flight.
+    // Allocate a new chunk for file B from the pool, confirm B actually reused the reclaimed
+    // address, and overwrite it with sentinel 0xA5 while file A's chunk 1 is still in flight.
     datasource ds_b{context, obj_b};
     advise(ds_b, chunk_size);
     REQUIRE(cache.claimed_bytes() == 2 * chunk_size);
+    auto const b_chunks =
+      cucascade::io::cache::fs_cache_test_access::materialised_chunks(cache, *obj_b, 0, chunk_size);
+    REQUIRE(b_chunks.size() == 1);
+    REQUIRE(b_chunks[0]->data == reclaimed_ptr);
     std::memset(reclaimed_ptr, 0xA5, chunk_size);
 
     // Release file A's worker so chunk 1 finishes (success or EIO) while chunk 0's former block is
     // held by file B.
-    pause.release_worker.count_down();
+    pause.release();
 
     if (scenario == 0 || scenario == 1) {
       auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
@@ -467,11 +525,14 @@ TEST_CASE("A2 forced reclaim and reuse of a ready host chunk stays safe while si
         CHECK_FALSE(prefetch_ok);
       }
     } else {
+      // `datasource::host_read_ranges_async` returns a `std::launch::deferred` joining future
+      // (`wait_for` returns `deferred`), so bound completion via chunk 1's ready callback first.
+      REQUIRE(pause.wait_hits(2, std::chrono::seconds{5}));
       REQUIRE(demand_fut.get() == 2 * chunk_size);
       CHECK(holds_file_bytes(demand_dst.data(), 0, 2 * chunk_size));
     }
 
-    reset_hook();
+    kvikio_host_reads::set_chunk_ready_hook_for_testing(nullptr);
 
     // Neither KvikIO nor cuCascade may have touched the reclaimed & reused buffer.
     CHECK(std::all_of(
@@ -490,8 +551,5 @@ TEST_CASE("A2 forced reclaim and reuse of a ready host chunk stays safe while si
     REQUIRE(ds_b2.host_read(0, chunk_size, out_b.data()) == chunk_size);
     CHECK(kvikio_host_reads::reads_served() == reads_before_hit);
     CHECK(std::all_of(out_b.begin(), out_b.end(), [](std::uint8_t b) { return b == 0x5A; }));
-
-    context->shutdown();
-    context->shutdown_cache();
   }
 }
