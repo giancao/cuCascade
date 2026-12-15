@@ -423,7 +423,9 @@ TEST_CASE("A2 forced reclaim and reuse of a ready host chunk stays safe while si
     auto context = cucascade::io::make_uring_ioctx_factory(*memory)(config);
     REQUIRE(context != nullptr);
     context->start();
-    context->initialize_cache(*memory, identity_cache_config(), nullptr);
+    auto cache_config                  = identity_cache_config();
+    cache_config.max_merged_fill_bytes = 0;  // keep chunk 0 and chunk 1 in separate slices
+    context->initialize_cache(*memory, cache_config, nullptr);
     REQUIRE(context->uses_fs_cache());
 
     // Release any paused worker and drain/join all reactor threads before clearing the global
