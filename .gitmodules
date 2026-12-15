@@ -1,4 +1,4 @@
 [submodule "kvikio"]
 	path = kvikio
 	url = https://github.com/giancao/kvikio.git
-	branch = io-uring-1-host-read
+	branch = io-uring-pr5-reactor-alloc-tests
