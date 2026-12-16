@@ -30,7 +30,9 @@
 #include <rmm/cuda_device.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -170,6 +172,18 @@ void require_writable(ioctx const& ctx, io_object const& obj, bool device, char 
 
 }  // namespace
 
+io_attribution_ledger& global_attribution_ledger(io_attribution_role role) noexcept
+{
+  static std::array<io_attribution_ledger, 4> ledgers;
+  auto const idx = static_cast<std::size_t>(role);
+  return ledgers[idx < ledgers.size() ? idx : 0];
+}
+
+io_attribution_snapshot global_attribution_snapshot(io_attribution_role role) noexcept
+{
+  return global_attribution_ledger(role).snapshot();
+}
+
 ioctx::ioctx()  = default;
 ioctx::~ioctx() = default;
 
@@ -243,7 +257,45 @@ size_t ioctx::host_read(const io_object& obj,
   // Without a cache the backend reads synchronously on this thread, bypassing
   // the reactor queues, so the priority only matters on the cache path.
   if (uses_fs_cache()) { return _cache->host_read(obj, offset, size, dst, handle, priority); }
-  return host_read_io(obj, offset, size, dst);
+  auto const start = std::chrono::steady_clock::now();
+  try {
+    auto const n          = host_read_io(obj, offset, size, dst);
+    auto const elapsed_ns = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start)
+        .count());
+    auto record = [&](io_attribution_ledger& target) noexcept {
+      target.record_host_read_io(n, elapsed_ns);
+      if (_attribution_role == io_attribution_role::disk_spill) {
+        target.record_disk_spill_read(n);
+      } else {
+        target.record_scan_success(n, 0, 0, 0);
+      }
+    };
+    record(*_attribution);
+    if (_attribution_role != io_attribution_role::none) {
+      record(global_attribution_ledger(_attribution_role));
+    }
+    return n;
+  } catch (std::system_error const& e) {
+    auto record_err = [&](io_attribution_ledger& target) noexcept {
+      if (e.code() == std::errc::operation_canceled) {
+        target.record_canceled();
+      } else {
+        target.record_error();
+      }
+    };
+    record_err(*_attribution);
+    if (_attribution_role != io_attribution_role::none) {
+      record_err(global_attribution_ledger(_attribution_role));
+    }
+    throw;
+  } catch (...) {
+    _attribution->record_error();
+    if (_attribution_role != io_attribution_role::none) {
+      global_attribution_ledger(_attribution_role).record_error();
+    }
+    throw;
+  }
 }
 
 exec::semi_future<size_t> ioctx::host_read_async(const io_object& obj,
@@ -402,6 +454,10 @@ std::size_t ioctx::host_write(const io_object& obj,
   try {
     auto const written = host_write_io(obj, offset, size, src);
     invalidate_cached(obj.object_path());
+    if (_attribution_role == io_attribution_role::disk_spill) {
+      _attribution->record_disk_spill_write(written);
+      global_attribution_ledger(_attribution_role).record_disk_spill_write(written);
+    }
     return written;
   } catch (...) {
     invalidate_cached(obj.object_path());

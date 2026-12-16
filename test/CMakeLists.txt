@@ -162,9 +162,9 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
       cucascade_io_tests PRIVATE io/cufile/test_cufile_api_optional.cpp
                                  io/cufile/test_cufile_ioctx.cpp)
   endif()
-  if(CUCASCADE_KVIKIO_HOST_READS)
+  if(CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
     target_sources(cucascade_io_tests
-                   PRIVATE io/uring/test_kvikio_host_reads_io.cpp)
+                   PRIVATE io/uring/test_kvikio_local_ioctx.cpp)
   endif()
 
   set_target_properties(cucascade_io_tests PROPERTIES CUDA_STANDARD 20
@@ -213,9 +213,9 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)
               cudf/test_dispose_eviction.cpp
               cudf/test_explicit_eviction.cpp
               cudf/test_write_cache_invalidation.cpp)
-    if(CUCASCADE_KVIKIO_HOST_READS)
+    if(CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
       target_sources(cucascade_cudf_tests
-                     PRIVATE cudf/test_kvikio_host_reads.cpp)
+                     PRIVATE cudf/test_kvikio_local_reads.cpp)
     endif()
   endif()
 

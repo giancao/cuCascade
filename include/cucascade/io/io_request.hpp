@@ -21,6 +21,7 @@
 #include <cucascade/cuda/device_copy_batch.hpp>
 #include <cucascade/error.hpp>
 #include <cucascade/exec/semi_future.hpp>
+#include <cucascade/io/io_attribution.hpp>
 #include <cucascade/io/types.hpp>
 
 #include <rmm/cuda_device.hpp>
@@ -90,6 +91,9 @@ class grouped_coordinator final {
   {
     return _tasks_remaining.load(std::memory_order_acquire);
   }
+
+  /// Attach non-overlapping logical byte attribution committed once on terminal settlement.
+  void set_attribution(io_attribution_commit commit) noexcept { _attribution = std::move(commit); }
 
   /**
    * @brief Add credits for a slice expansion.
@@ -221,8 +225,10 @@ class grouped_coordinator final {
     }
 
     if (error != nullptr) {
+      _attribution.commit_failure(error);
       _promise.set_exception(std::move(error));
     } else {
+      _attribution.commit_success();
       _promise.set_value(_bytes_requested);
     }
   }
@@ -238,6 +244,7 @@ class grouped_coordinator final {
   bool _future_taken{false};
   bool _fulfilled{false};
   exec::promise<std::size_t> _promise;
+  io_attribution_commit _attribution;
 };
 
 /**

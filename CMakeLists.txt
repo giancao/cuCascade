@@ -41,8 +41,8 @@ option(
   ON)
 
 option(
-  CUCASCADE_KVIKIO_HOST_READS
-  "Serve the host reads of local files of the io_uring context through KvikIO (kvikio submodule, a private static build)"
+  CUCASCADE_ENABLE_KVIKIO_LOCAL_READS
+  "Enable KvikIO-backed local read-only io_uring context (kvikio submodule, a private static build)"
   ON)
 
 option(
@@ -221,7 +221,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY)
     # layer's AES-GCM and key schedule) and SigV4's HMAC / SHA-256.
     find_package(OpenSSL REQUIRED)
 
-    if(CUCASCADE_KVIKIO_HOST_READS)
+    if(CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
       include(cmake/kvikio_private.cmake)
     endif()
 
@@ -501,9 +501,9 @@ if(CUCASCADE_BUILD_IO)
     cucascade_io_objects PROPERTIES CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE
                                                        ON)
 
-  if(CUCASCADE_KVIKIO_HOST_READS)
+  if(CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
     target_compile_definitions(cucascade_io_objects
-                               PRIVATE CUCASCADE_KVIKIO_HOST_READS)
+                               PRIVATE CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
     # KvikIO's headers are installed by its build.
     add_dependencies(cucascade_io_objects cucascade_kvikio_build)
   endif()
@@ -607,7 +607,7 @@ if(CUCASCADE_BUILD_STATIC_LIBS)
       target_link_libraries(
         cucascade_io_static PUBLIC ${CUCASCADE_IO_LINK_LIBS} cucascade_static
                                    cucascade_io_thirdparty)
-      if(CUCASCADE_KVIKIO_HOST_READS)
+      if(CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
         # The private KvikIO archive goes into the final link of the consumer,
         # which keeps its symbols out of a shared library it builds (only in the
         # build tree: the archive is not installed).
@@ -698,7 +698,7 @@ if(CUCASCADE_BUILD_SHARED_LIBS)
       target_link_libraries(
         cucascade_io_shared PUBLIC ${CUCASCADE_IO_LINK_LIBS} cucascade_shared
                                    cucascade_io_thirdparty)
-      if(CUCASCADE_KVIKIO_HOST_READS)
+      if(CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
         target_link_libraries(cucascade_io_shared
                               PRIVATE $<BUILD_INTERFACE:cucascade_kvikio>)
         target_link_options(cucascade_io_shared PRIVATE

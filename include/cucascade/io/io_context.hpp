@@ -22,6 +22,7 @@
 #include <cucascade/exec/semi_future.hpp>
 #include <cucascade/io/cache/config.hpp>
 #include <cucascade/io/cache/metadata_store.hpp>
+#include <cucascade/io/io_attribution.hpp>
 #include <cucascade/io/types.hpp>
 #include <cucascade/io/uri_parser.hpp>
 
@@ -318,6 +319,30 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
     return *_metadata_store;
   }
 
+  /// Logical role for non-overlapping byte attribution (@c scan_native,
+  /// @c scan_kvikio, @c disk_spill, or @c none).
+  void set_attribution_role(io_attribution_role role) noexcept { _attribution_role = role; }
+
+  [[nodiscard]] io_attribution_role attribution_role() const noexcept { return _attribution_role; }
+
+  [[nodiscard]] std::shared_ptr<io_attribution_ledger> const& attribution_ledger() const noexcept
+  {
+    return _attribution;
+  }
+
+  [[nodiscard]] io_attribution_snapshot attribution_snapshot() const noexcept
+  {
+    return _attribution->snapshot();
+  }
+
+  void record_cache_hit(std::uint64_t bytes) noexcept
+  {
+    _attribution->record_cache_hit(bytes);
+    if (_attribution_role != io_attribution_role::none) {
+      global_attribution_ledger(_attribution_role).record_cache_hit(bytes);
+    }
+  }
+
   // -- Physical range alignment ------------------------------------------------
 
   /// Align each input range's ends outward to the backend's I/O alignment and
@@ -565,6 +590,9 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
     return supports_vector_host_read() || supports_host_to_device_read();
   }
 
+  /// Total pinned host staging bytes owned/borrowed by this context (0 if unreported).
+  [[nodiscard]] virtual std::size_t host_staging_bytes() const noexcept { return 0; }
+
  protected:
   /// Backend hook: open native handles / resolve metadata for @p path and
   /// return a populated io_object.  Invoked by @c open_datasource; not part of
@@ -602,6 +630,10 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   /// the completions of asynchronous writes, which can outlive the ioctx (see
   /// @c ~templated_ioctx).
   std::shared_ptr<cache::metadata_store> _metadata_store{std::make_shared<cache::metadata_store>()};
+
+  /// Per-context attribution ledger; survives @c shutdown_cache / @c reset_caches.
+  std::shared_ptr<io_attribution_ledger> _attribution{std::make_shared<io_attribution_ledger>()};
+  io_attribution_role _attribution_role{io_attribution_role::none};
 
  private:
   /// Shared body of the asynchronous write forms: validate, build the write

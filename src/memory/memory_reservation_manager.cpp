@@ -150,6 +150,10 @@ memory_reservation_manager::~memory_reservation_manager()
   for (auto& space : _memory_spaces) {
     if (space->get_tier() == Tier::DISK) { space.reset(); }
   }
+  // Wait for deferred ioctx teardowns and active HOST staging borrows to return
+  // their blocks before any HOST memory_space / fixed_size_host_memory_resource
+  // is destroyed.
+  _lifetime_domain.drain_and_stop();
 }
 
 std::unique_ptr<reservation> memory_reservation_manager::request_reservation(

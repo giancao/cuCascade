@@ -446,6 +446,9 @@ struct prepared_io_slice {
   /// Read (default), write or flush.  A write slice carries exactly one source:
   /// a contiguous host buffer or a device buffer, which the reactor only reads.
   io_op_kind kind{io_op_kind::read};
+  /// True only for slices originated by @c fs_cache::submit_prefetch, for exact
+  /// demand-vs-prefetch byte attribution independent of @c priority.
+  bool is_prefetch{false};
 
   prepared_io_slice() noexcept = default;
   explicit prepared_io_slice(range r, host_buffer h) noexcept : rng(r), h_buffer(std::move(h)) {}

@@ -15,8 +15,8 @@
 # the License.
 # =============================================================================
 
-# KvikIO from the kvikio submodule, for the host reads of local files
-# (src/io/uring/kvikio_host_reads.cpp). It is built in its own CMake project as
+# KvikIO from the kvikio submodule, for the local read-only io_uring context
+# (src/io/uring/kvikio_local_ioctx.cpp). It is built in its own CMake project as
 # a static library whose namespace is renamed at compile time, so it never meets
 # the libkvikio.so that libcudf loads: the two copies share no symbol name, and
 # no kvikio::kvikio target appears in this project for libcudf's or libcuvs's
@@ -34,7 +34,7 @@ set(CUCASCADE_KVIKIO_SOURCE_DIR
 if(NOT EXISTS "${CUCASCADE_KVIKIO_SOURCE_DIR}/CMakeLists.txt")
   message(
     FATAL_ERROR
-      "CUCASCADE_KVIKIO_HOST_READS needs the kvikio submodule: git submodule update --init kvikio"
+      "CUCASCADE_ENABLE_KVIKIO_LOCAL_READS needs the kvikio submodule: git submodule update --init kvikio"
   )
 endif()
 
@@ -42,6 +42,8 @@ set(CUCASCADE_KVIKIO_DEFINITION "kvikio=cucascade_kvikio")
 set(_kvikio_prefix "${CMAKE_BINARY_DIR}/kvikio-private")
 set(CUCASCADE_KVIKIO_INCLUDE_DIR "${_kvikio_prefix}/include")
 set(_kvikio_archive "${_kvikio_prefix}/lib/libkvikio.a")
+set(CUCASCADE_KVIKIO_HEADER_SENTINEL
+    "${CUCASCADE_KVIKIO_INCLUDE_DIR}/kvikio/experimental/io_context.hpp")
 
 if(CMAKE_BUILD_TYPE)
   set(_kvikio_build_type "${CMAKE_BUILD_TYPE}")
@@ -54,6 +56,7 @@ ExternalProject_Add(
   SOURCE_DIR "${CUCASCADE_KVIKIO_SOURCE_DIR}"
   BINARY_DIR "${CMAKE_BINARY_DIR}/kvikio-private-build"
   INSTALL_DIR "${_kvikio_prefix}"
+  BUILD_ALWAYS ON
   CMAKE_ARGS
     -DCMAKE_BUILD_TYPE=${_kvikio_build_type}
     -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
@@ -70,7 +73,7 @@ ExternalProject_Add(
     -DKvikIO_BUILD_NSYS_PLUGIN=OFF
     -DKvikIO_REMOTE_SUPPORT=OFF
     -DKvikIO_IO_URING_SUPPORT=ON
-  BUILD_BYPRODUCTS "${_kvikio_archive}"
+  BUILD_BYPRODUCTS "${_kvikio_archive}" "${CUCASCADE_KVIKIO_HEADER_SENTINEL}"
   USES_TERMINAL_CONFIGURE ON
   USES_TERMINAL_BUILD ON)
 

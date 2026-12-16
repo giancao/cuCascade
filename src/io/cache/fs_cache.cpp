@@ -354,9 +354,13 @@ struct fs_cache::cached_copy_retirement {
   std::shared_ptr<cache_generation> generation;
   std::shared_ptr<exec::completion_controller::slot> lifetime;
   std::shared_ptr<grouped_coordinator> coordinator;
+  std::shared_ptr<io_attribution_ledger> attribution;
+  io_attribution_role attribution_role{io_attribution_role::none};
+  std::uint64_t hit_bytes{0};
   std::latch published{1};
   std::atomic<bool> finished{false};
   bool pins_released{false};
+  bool pins_quarantined{false};
   /// Set (before @ref signal_published) when the copies were retired by their
   /// own event rather than a stream lane; see retire_pins_after_stream.
   std::unique_ptr<cucascade::cuda::cuda_event> copies_done;
@@ -396,16 +400,39 @@ struct fs_cache::cached_copy_retirement {
     }
   }
 
-  void finish(cudaError_t status) noexcept
+  void finish(cudaError_t status, bool dma_stop_proven) noexcept
   {
     if (finished.exchange(true, std::memory_order_acq_rel)) { return; }
-    release_pins();
-    generation.reset();
     if (status == cudaSuccess) {
+      release_pins();
+      generation.reset();
+      if (hit_bytes != 0 && attribution != nullptr) {
+        attribution->record_cache_hit(hit_bytes);
+        if (attribution_role != io_attribution_role::none) {
+          global_attribution_ledger(attribution_role).record_cache_hit(hit_bytes);
+        }
+      }
       coordinator->on_complete();
-    } else {
-      coordinator->report_error(status);
+      return;
     }
+
+    // DMA-safety (R06): never release chunk read pins unless DMA stop is proven
+    // (event/stream sync succeeded) or the CUDA context is terminally dead.
+    // Leaving pins held prevents reclaim_chunk_buffers from returning pinned
+    // host pages to fixed_size_host_memory_resource while H2D DMA may still run.
+    if (dma_stop_proven || cucascade::terminal_cuda_status(status)) {
+      release_pins();
+    } else {
+      pins_released    = true;
+      pins_quarantined = true;
+      CUCASCADE_LOG_ERROR(
+        "fs_cache: quarantining {} pinned chunk(s) after non-terminal CUDA error ({}) without "
+        "proven DMA stop",
+        pins.size(),
+        cudaGetErrorString(status));
+    }
+    generation.reset();
+    coordinator->report_error(status);
   }
 };
 
@@ -1488,13 +1515,16 @@ exec::semi_future<std::size_t> fs_cache::host_read_ranges_async(const io_object&
 
     // Dispatch first, then satisfy resident pieces while the backend is already
     // filling the misses. A read pin keeps each source stable for the memcpy.
+    std::uint64_t host_hit_bytes = 0;
     for (auto const& copy : hits) {
       std::memcpy(copy.dst,
                   copy.chunk->data + (copy.requested.offset - copy.chunk->offset),
                   copy.requested.size);
+      host_hit_bytes += copy.requested.size;
       copy.chunk->state.release_read();
     }
     hits.clear();
+    if (host_hit_bytes != 0 && _io_ctx != nullptr) { _io_ctx->record_cache_hit(host_hit_bytes); }
 
     _counters.hits.fetch_add(n_hits, std::memory_order_relaxed);
     _counters.h2d.fetch_add(n_loads, std::memory_order_relaxed);
@@ -1551,11 +1581,12 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
   std::vector<cached_chunk*> claimed;
   cucascade::cuda::device_copy_batch cached_copies;
   std::vector<prepared_io_slice> prepared;
-  std::size_t logical_bytes = 0;
-  std::size_t reads         = 0;
-  std::size_t hits          = 0;
-  std::size_t loads         = 0;
-  std::size_t misses        = 0;
+  std::size_t logical_bytes      = 0;
+  std::uint64_t cached_hit_bytes = 0;
+  std::size_t reads              = 0;
+  std::size_t hits               = 0;
+  std::size_t loads              = 0;
+  std::size_t misses             = 0;
 
   std::shared_ptr<exec::completion_controller::slot> lifetime;
   std::shared_ptr<cache_generation> generation;
@@ -1614,6 +1645,7 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
             chunk->state.try_pin_covering(off, _chunk_size, needed.offset, needed.end())) {
           pinned.push_back(chunk);
           cached_copies.add(device_dst, chunk->data + (needed.offset - chunk->offset), needed.size);
+          cached_hit_bytes += needed.size;
           ++hits;
           continue;
         }
@@ -1670,6 +1702,11 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
         retirement->generation  = generation;
         retirement->lifetime    = lifetime;
         retirement->coordinator = coordinator;
+        if (_io_ctx != nullptr) {
+          retirement->attribution      = _io_ctx->attribution_ledger();
+          retirement->attribution_role = _io_ctx->attribution_role();
+        }
+        retirement->hit_bytes = cached_hit_bytes;
 
         exec::invocable<void()> completion_task{
           [this, retirement]() noexcept { wait_for_retirement(*retirement); }};
@@ -1730,7 +1767,7 @@ void fs_cache::poll_event_retirements() noexcept
     }
     if (ready == nullptr) return;
     if (status != cudaSuccess) std::ignore = cudaGetLastError();
-    ready->finish(status);
+    ready->finish(status, /*dma_stop_proven=*/status == cudaSuccess);
   }
 }
 
@@ -1804,9 +1841,11 @@ void fs_cache::retire_pins_after_stream(::cuda::stream_ref stream,
     }
     // Copies may be queued without an event to wait on: synchronize before the
     // pins go.
-    auto const sync = cudaStreamSynchronize(cudaStreamPerThread);
-    std::ignore     = cudaGetLastError();
-    retirement->finish(status == cudaSuccess ? sync : status);
+    auto const sync        = cudaStreamSynchronize(cudaStreamPerThread);
+    std::ignore            = cudaGetLastError();
+    bool const dma_stopped = (sync == cudaSuccess) || cucascade::terminal_cuda_status(sync) ||
+                             cucascade::terminal_cuda_status(status);
+    retirement->finish(status == cudaSuccess ? sync : status, dma_stopped);
     retirement->signal_published();
     return;
   }
@@ -1820,14 +1859,19 @@ void fs_cache::retire_pins_after_stream(::cuda::stream_ref stream,
   }
 
   if (lane == nullptr) {
-    cudaError_t status = cudaErrorUnknown;
+    cudaError_t enqueue_status = cudaErrorUnknown;
+    cudaError_t sync_status    = cudaErrorUnknown;
     try {
-      status = copies.enqueue(stream);
-      if (status == cudaSuccess) { status = cudaStreamSynchronize(stream.get()); }
+      enqueue_status = copies.enqueue(stream);
+      sync_status    = cudaStreamSynchronize(stream.get());
     } catch (...) {
-      status = cudaErrorUnknown;
+      if (enqueue_status == cudaSuccess) { enqueue_status = cudaErrorUnknown; }
+      sync_status = cudaErrorUnknown;
     }
-    retirement->finish(status);
+    bool const dma_stopped = (sync_status == cudaSuccess) ||
+                             cucascade::terminal_cuda_status(sync_status) ||
+                             cucascade::terminal_cuda_status(enqueue_status);
+    retirement->finish(enqueue_status == cudaSuccess ? sync_status : enqueue_status, dma_stopped);
     retirement->signal_published();
     return;
   }
@@ -1844,7 +1888,11 @@ void fs_cache::retire_pins_after_stream(::cuda::stream_ref stream,
         enqueue_status = cudaErrorUnknown;
       }
       submission.on_retire([retirement, enqueue_status](cudaError_t stream_status) noexcept {
-        retirement->finish(enqueue_status == cudaSuccess ? stream_status : enqueue_status);
+        bool const dma_stopped = (stream_status == cudaSuccess) ||
+                                 cucascade::terminal_cuda_status(stream_status) ||
+                                 cucascade::terminal_cuda_status(enqueue_status);
+        retirement->finish(enqueue_status == cudaSuccess ? stream_status : enqueue_status,
+                           dma_stopped);
       });
       commit_status = submission.commit();
       retirement->signal_published();
@@ -1858,13 +1906,15 @@ void fs_cache::retire_pins_after_stream(::cuda::stream_ref stream,
   } catch (...) {
     // A failure while staging the retirement may follow partially-enqueued
     // copies. Synchronize before releasing their source pins.
-    cudaError_t status = cudaErrorUnknown;
+    cudaError_t sync_status = cudaErrorUnknown;
     try {
-      status = cudaStreamSynchronize(stream.get());
+      sync_status = cudaStreamSynchronize(stream.get());
     } catch (...) {
-      status = cudaErrorUnknown;
+      sync_status = cudaErrorUnknown;
     }
-    retirement->finish(status);
+    bool const dma_stopped =
+      (sync_status == cudaSuccess) || cucascade::terminal_cuda_status(sync_status);
+    retirement->finish(sync_status == cudaSuccess ? cudaErrorUnknown : sync_status, dma_stopped);
     retirement->signal_published();
   }
 }
@@ -2130,6 +2180,7 @@ bool fs_cache::prefetch(cache_handle& handle,
     for (auto& slice : prepared) {
       slice.on_complete = completion;
       slice.priority    = io_priority::low;
+      slice.is_prefetch = true;
     }
   } catch (...) {
     return fail_setup();
