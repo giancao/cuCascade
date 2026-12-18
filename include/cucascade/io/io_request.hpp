@@ -51,6 +51,16 @@
 
 namespace cucascade::io {
 
+namespace detail {
+// Failure reporting follows Sirius device health. Only terminal_cuda_status
+// can establish DMA stop, regardless of the reporting priority.
+[[nodiscard]] inline bool fatal_io_status(cudaError_t status) noexcept
+{
+  return terminal_cuda_status(status) || status == cudaErrorECCUncorrectable ||
+         status == cudaErrorContextIsDestroyed || status == cudaErrorUnknown;
+}
+}  // namespace detail
+
 /**
  * @brief Fan-in shared by every physical operation derived from one logical read.
  *
@@ -119,9 +129,9 @@ class grouped_coordinator final {
 
   void on_complete() noexcept { settle_one(); }
 
-  /// The request resolves with the first error reported -- unless a later one is a CUDA failure
-  /// that put the device's context out of service (see terminal_cuda_status), which replaces an
-  /// ordinary first error: it is the one a caller must not miss.
+  /// The request resolves with the first error reported -- unless a later one is a fatal CUDA
+  /// failure (see detail::fatal_io_status), which replaces an ordinary first error: it is the one a
+  /// caller must not miss.
   void report_error(error_type const& error,
                     std::source_location loc = std::source_location::current()) noexcept
   {
@@ -162,17 +172,17 @@ class grouped_coordinator final {
   }
 
  private:
-  /// Whether @p error is a CUDA failure that put the device's context out of service.
+  /// Whether a CUDA failure takes precedence over ordinary request errors.
   [[nodiscard]] static bool is_terminal(error_type const& error) noexcept
   {
     if (auto const* status = std::get_if<cudaError_t>(&error)) {
-      return terminal_cuda_status(*status);
+      return detail::fatal_io_status(*status);
     }
     if (auto const* thrown = std::get_if<std::exception_ptr>(&error); thrown && *thrown) {
       try {
         std::rethrow_exception(*thrown);
       } catch (cuda_status_error const& e) {
-        return terminal_cuda_status(e.error_code());
+        return detail::fatal_io_status(e.error_code());
       } catch (...) {
       }
     }

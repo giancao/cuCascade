@@ -28,6 +28,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <span>
@@ -37,6 +38,26 @@
 #include <vector>
 
 namespace cucascade::io {
+
+namespace detail {
+/// Thread-local depth counter shared across @c cucascade_io translation units so
+/// dropping the final @c std::shared_ptr to an @c ioctx inside a reactor worker,
+/// synchronous submission frame, or @c fs_cache completion waiter defers teardown
+/// off-stack instead of self-joining or deadlocking on @c drain_inflight_io().
+[[nodiscard]] std::size_t& defer_destroy_scope_depth() noexcept;
+
+struct defer_destroy_scope {
+  defer_destroy_scope() noexcept { ++defer_destroy_scope_depth(); }
+  ~defer_destroy_scope() noexcept { --defer_destroy_scope_depth(); }
+  defer_destroy_scope(defer_destroy_scope const&)            = delete;
+  defer_destroy_scope& operator=(defer_destroy_scope const&) = delete;
+};
+
+[[nodiscard]] inline bool in_defer_destroy_scope() noexcept
+{
+  return defer_destroy_scope_depth() > 0;
+}
+}  // namespace detail
 
 enum class io_context_type { uring, restful, s3rdma, cufile };
 
@@ -369,6 +390,10 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   // @c automatic, every read goes high (demand); only an explicit @c low
   // goes low.  A backend without tiered queues ignores it.
 
+  /// Synchronous cache-bypassing host read with full logical byte attribution
+  /// (used by spill paths that must never populate or consult @c fs_cache).
+  size_t host_read_uncached(const io_object& obj, size_t offset, size_t size, uint8_t* dst);
+
   size_t host_read(const io_object& obj,
                    size_t offset,
                    size_t size,
@@ -636,6 +661,10 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   io_attribution_role _attribution_role{io_attribution_role::none};
 
  private:
+  friend class cache::fs_cache;
+  // Check backend admission on paths that can finish without calling the backend.
+  [[nodiscard]] std::exception_ptr read_admission_error(io_object const& obj) const noexcept;
+
   /// Shared body of the asynchronous write forms: validate, build the write
   /// slices, invalidate the object's path, dispatch to @ref mixed_writev_async_io
   /// and invalidate again once the write settled.

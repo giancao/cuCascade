@@ -65,10 +65,10 @@ class lifetime_domain {
   /// Release a borrower AFTER all borrowed blocks have been returned to the resource.
   void release_borrow() noexcept
   {
-    if (_active_borrows.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-      std::lock_guard<std::mutex> lock(_mtx);
-      _cv.notify_all();
-    }
+    // Once drain_and_stop sees zero it may destroy the domain. Publish zero
+    // and finish all access to the condition variable under its lock.
+    std::lock_guard<std::mutex> lock(_mtx);
+    if (_active_borrows.fetch_sub(1, std::memory_order_acq_rel) == 1) { _cv.notify_all(); }
   }
 
   [[nodiscard]] std::size_t active_borrows() const noexcept
@@ -105,13 +105,10 @@ class lifetime_domain {
           _head = node;
         }
         _tail = node;
+        _cv.notify_all();
       }
     }
-    if (run_inline) {
-      node->destroy(node);
-      return;
-    }
-    _cv.notify_all();
+    if (run_inline) { node->destroy(node); }
   }
 
   [[nodiscard]] bool on_reaper_thread() const noexcept
@@ -127,15 +124,14 @@ class lifetime_domain {
     std::thread to_join;
     {
       std::unique_lock<std::mutex> lock(_mtx);
+      if (_started && std::this_thread::get_id() == _reaper_tid) { return; }
       _cv.wait(lock, [this]() noexcept {
         return _head == nullptr && !_reaping &&
                _active_borrows.load(std::memory_order_acquire) == 0;
       });
       if (_started) {
         _stop = true;
-        if (_reaper.joinable() && std::this_thread::get_id() != _reaper_tid) {
-          to_join = std::move(_reaper);
-        }
+        if (_reaper.joinable()) { to_join = std::move(_reaper); }
         _started    = false;
         _reaper_tid = std::thread::id{};
       }
@@ -174,8 +170,8 @@ class lifetime_domain {
       {
         std::lock_guard<std::mutex> lock(_mtx);
         _reaping = false;
+        _cv.notify_all();
       }
-      _cv.notify_all();
     }
   }
 

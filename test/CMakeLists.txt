@@ -165,6 +165,8 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
   if(CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
     target_sources(cucascade_io_tests
                    PRIVATE io/uring/test_kvikio_local_ioctx.cpp)
+    target_compile_definitions(cucascade_io_tests
+                               PRIVATE CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
   endif()
 
   set_target_properties(cucascade_io_tests PROPERTIES CUDA_STANDARD 20

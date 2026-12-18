@@ -24,6 +24,8 @@ project(
   LANGUAGES CXX CUDA
   DESCRIPTION "GPU memory management and data representation library")
 
+include(GNUInstallDirs)
+
 # Options
 option(CUCASCADE_BUILD_TESTS "Build the test suite" ON)
 option(CUCASCADE_BUILD_BENCHMARKS "Build the benchmark suite" ON)
@@ -504,6 +506,8 @@ if(CUCASCADE_BUILD_IO)
   if(CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
     target_compile_definitions(cucascade_io_objects
                                PRIVATE CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
+    target_link_libraries(cucascade_io_objects
+                          PRIVATE rapids_logger::rapids_logger)
     # KvikIO's headers are installed by its build.
     add_dependencies(cucascade_io_objects cucascade_kvikio_build)
   endif()
@@ -609,13 +613,22 @@ if(CUCASCADE_BUILD_STATIC_LIBS)
                                    cucascade_io_thirdparty)
       if(CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
         # The private KvikIO archive goes into the final link of the consumer,
-        # which keeps its symbols out of a shared library it builds (only in the
-        # build tree: the archive is not installed).
-        target_link_libraries(cucascade_io_static
-                              PUBLIC $<BUILD_INTERFACE:cucascade_kvikio>)
+        # keeping its symbols out of a shared library it builds. When installed,
+        # the archive ships alongside libcucascade_io.a as libcucascade_kvikio.a
+        # so installed static consumers link cleanly.
+        target_link_libraries(
+          cucascade_io_static
+          PUBLIC
+            $<BUILD_INTERFACE:cucascade_kvikio>
+            $<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${CMAKE_INSTALL_LIBDIR}/libcucascade_kvikio.a>
+            $<INSTALL_INTERFACE:PkgConfig::LIBURING>
+            $<INSTALL_INTERFACE:rapids_logger::rapids_logger>
+            $<INSTALL_INTERFACE:Threads::Threads>
+            $<INSTALL_INTERFACE:${CMAKE_DL_LIBS}>)
         target_link_options(
           cucascade_io_static INTERFACE
-          $<BUILD_INTERFACE:LINKER:--exclude-libs,libkvikio.a>)
+          $<BUILD_INTERFACE:LINKER:--exclude-libs,libkvikio.a>
+          $<INSTALL_INTERFACE:LINKER:--exclude-libs,libcucascade_kvikio.a>)
       endif()
       target_compile_features(cucascade_io_static PUBLIC cxx_std_20)
 
@@ -775,7 +788,6 @@ endif()
 # =============================================================================
 # Installation
 # =============================================================================
-include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
 # Install headers
@@ -857,6 +869,16 @@ install(
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
   INCLUDES
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+if(CUCASCADE_BUILD_STATIC_LIBS
+   AND CUCASCADE_BUILD_IO
+   AND NOT CUCASCADE_TOPOLOGY_ONLY
+   AND CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
+  install(
+    FILES "${CUCASCADE_KVIKIO_ARCHIVE}"
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    RENAME libcucascade_kvikio.a)
+endif()
 
 # Install export targets
 install(

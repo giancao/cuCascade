@@ -77,6 +77,15 @@ class kvikio_local_ioctx final : public ioctx {
   /// Create a per-GPU NUMA-local context borrowing external portable HOST blocks
   /// from each group's @c staging_mr (0 write reactors, @p readers_per_group read
   /// reactors per group).
+  ///
+  /// Lifetime domain invariant:
+  ///  - All managed resources must belong to the same manager. Its lifetime domain
+  ///    is inferred only when every resource is managed. An explicit @p domain
+  ///    must match the manager's domain.
+  ///  - Any standalone @c staging_mr requires an explicit @p domain, even in a
+  ///    mixed group list. Drain it before destroying the standalone resource.
+  ///  - Violations and @c &memory::lifetime_domain::fallback() throw
+  ///    @c std::invalid_argument before any blocks are borrowed.
   [[nodiscard]] static std::shared_ptr<kvikio_local_ioctx> create(
     std::vector<device_group> const& groups,
     std::size_t readers_per_group,
@@ -141,22 +150,22 @@ class kvikio_local_ioctx final : public ioctx {
   exec::semi_future<std::size_t> mixed_readv_async_io(
     io_object const& obj, std::vector<prepared_io_slice>&& slices) noexcept override;
 
-  /// Test instrumentation hooks (no-op unless installed by tests).
-  struct test_hooks {
-    static std::uint64_t deferred_destroy_count() noexcept;
-    static void reset_counters() noexcept;
-    static void set_on_chunk_ready_hook(void (*hook)(void*) noexcept, void* arg) noexcept;
-    static void set_open_hook(void (*hook)(std::string const&)) noexcept;
-  };
-
  protected:
   std::shared_ptr<io_object> create_io_object(std::string path) override;
 
  private:
+  friend class cucascade::io::ioctx;
+  void validate_read(io_object const& obj) const;
+
   struct impl;
 
   struct destroy_node : cucascade::memory::deferred_destroy_node {
     kvikio_local_ioctx* self{nullptr};
+  };
+
+  struct close_node : cucascade::memory::deferred_destroy_node {
+    kvikio_local_ioctx* self{nullptr};
+    std::shared_ptr<ioctx> keepalive;
   };
 
   struct passkey {
@@ -181,6 +190,8 @@ class kvikio_local_ioctx final : public ioctx {
   std::size_t _planned_staging_bytes{0};
   cucascade::memory::lifetime_domain* _lifetime_domain{nullptr};
   destroy_node _destroy_node{};
+  close_node _close_node{};
+  std::atomic<bool> _close_enqueued{false};
 
   mutable std::shared_mutex _lifecycle_mtx;
   lifecycle_state _state{lifecycle_state::constructed};

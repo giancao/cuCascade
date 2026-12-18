@@ -24,6 +24,9 @@
 #include <cucascade/io/io_errors.hpp>
 #include <cucascade/io/templated_ioctx.hpp>
 #include <cucascade/io/types.hpp>
+#ifdef CUCASCADE_ENABLE_KVIKIO_LOCAL_READS
+#include <cucascade/io/uring/kvikio_local_ioctx.hpp>
+#endif
 #include <cucascade/log/logging.hpp>
 #include <cucascade/memory/stream_pool.hpp>
 
@@ -172,6 +175,16 @@ void require_writable(ioctx const& ctx, io_object const& obj, bool device, char 
 
 }  // namespace
 
+namespace detail {
+
+std::size_t& defer_destroy_scope_depth() noexcept
+{
+  thread_local std::size_t depth = 0;
+  return depth;
+}
+
+}  // namespace detail
+
 io_attribution_ledger& global_attribution_ledger(io_attribution_role role) noexcept
 {
   static std::array<io_attribution_ledger, 4> ledgers;
@@ -244,19 +257,26 @@ std::shared_ptr<io_object> ioctx::create_io_object(std::string path, std::uint64
   return create_io_object(std::move(path));
 }
 
-size_t ioctx::host_read(const io_object& obj,
-                        size_t offset,
-                        size_t size,
-                        uint8_t* dst,
-                        cache::cache_handle* handle,
-                        io_priority priority)
+std::exception_ptr ioctx::read_admission_error(io_object const& obj) const noexcept
 {
-  auto const& message =
-    nvtx3::registered_string_in<libcucascade_domain>::get<io_read_to_host_message>();
-  nvtx_range const read_range{message, nvtx3::payload{static_cast<std::uint64_t>(size)}};
-  // Without a cache the backend reads synchronously on this thread, bypassing
-  // the reactor queues, so the priority only matters on the cache path.
-  if (uses_fs_cache()) { return _cache->host_read(obj, offset, size, dst, handle, priority); }
+#ifdef CUCASCADE_ENABLE_KVIKIO_LOCAL_READS
+  if (auto const* ctx = dynamic_cast<uring::kvikio_local_ioctx const*>(this)) {
+    try {
+      ctx->validate_read(obj);
+    } catch (...) {
+      auto error = std::current_exception();
+      io_attribution_commit{_attribution, _attribution_role}.commit_failure(error);
+      return error;
+    }
+  }
+#else
+  std::ignore = obj;
+#endif
+  return {};
+}
+
+size_t ioctx::host_read_uncached(const io_object& obj, size_t offset, size_t size, uint8_t* dst)
+{
   auto const start = std::chrono::steady_clock::now();
   try {
     auto const n          = host_read_io(obj, offset, size, dst);
@@ -276,26 +296,30 @@ size_t ioctx::host_read(const io_object& obj,
       record(global_attribution_ledger(_attribution_role));
     }
     return n;
-  } catch (std::system_error const& e) {
-    auto record_err = [&](io_attribution_ledger& target) noexcept {
-      if (e.code() == std::errc::operation_canceled) {
-        target.record_canceled();
-      } else {
-        target.record_error();
-      }
-    };
-    record_err(*_attribution);
-    if (_attribution_role != io_attribution_role::none) {
-      record_err(global_attribution_ledger(_attribution_role));
-    }
-    throw;
   } catch (...) {
-    _attribution->record_error();
-    if (_attribution_role != io_attribution_role::none) {
-      global_attribution_ledger(_attribution_role).record_error();
-    }
+#ifdef CUCASCADE_ENABLE_KVIKIO_LOCAL_READS
+    // Direct KvikIO host_read_io callers also observe and count rejection.
+    if (dynamic_cast<uring::kvikio_local_ioctx const*>(this) != nullptr) { throw; }
+#endif
+    io_attribution_commit{_attribution, _attribution_role}.commit_failure(std::current_exception());
     throw;
   }
+}
+
+size_t ioctx::host_read(const io_object& obj,
+                        size_t offset,
+                        size_t size,
+                        uint8_t* dst,
+                        cache::cache_handle* handle,
+                        io_priority priority)
+{
+  auto const& message =
+    nvtx3::registered_string_in<libcucascade_domain>::get<io_read_to_host_message>();
+  nvtx_range const read_range{message, nvtx3::payload{static_cast<std::uint64_t>(size)}};
+  // Without a cache the backend reads synchronously on this thread, bypassing
+  // the reactor queues, so the priority only matters on the cache path.
+  if (uses_fs_cache()) { return _cache->host_read(obj, offset, size, dst, handle, priority); }
+  return host_read_uncached(obj, offset, size, dst);
 }
 
 exec::semi_future<size_t> ioctx::host_read_async(const io_object& obj,
@@ -326,7 +350,10 @@ exec::semi_future<size_t> ioctx::device_read_async(const io_object& obj,
 exec::semi_future<size_t> ioctx::host_read_async_io(
   const io_object& obj, size_t offset, size_t size, uint8_t* dst, io_priority priority) noexcept
 {
-  if (size == 0) return exec::make_semi_future<size_t>(0);
+  if (size == 0) {
+    if (auto error = read_admission_error(obj)) return exec::make_semi_future<size_t>(error);
+    return exec::make_semi_future<size_t>(0);
+  }
   try {
     if (dst == nullptr) throw std::invalid_argument("host read destination is null");
     std::vector<prepared_io_slice> slices{prepared_io_slice{range{offset, size}, host_buffer{dst}}};
@@ -344,7 +371,10 @@ exec::semi_future<size_t> ioctx::device_read_async_io(const io_object& obj,
                                                       ::cuda::stream_ref stream,
                                                       io_priority priority) noexcept
 {
-  if (size == 0) return exec::make_semi_future<size_t>(0);
+  if (size == 0) {
+    if (auto error = read_admission_error(obj)) return exec::make_semi_future<size_t>(error);
+    return exec::make_semi_future<size_t>(0);
+  }
   try {
     if (dst == nullptr) throw std::invalid_argument("device read destination is null");
     std::vector<prepared_io_slice> slices{
@@ -360,7 +390,10 @@ exec::semi_future<size_t> ioctx::host_readv_async_io(const io_object& obj,
                                                      std::span<const slice> slices,
                                                      io_priority priority) noexcept
 {
-  if (slices.empty()) return exec::make_semi_future<size_t>(0);
+  if (slices.empty()) {
+    if (auto error = read_admission_error(obj)) return exec::make_semi_future<size_t>(error);
+    return exec::make_semi_future<size_t>(0);
+  }
   try {
     auto const resolved = resolve_priority(priority, io_priority::high);
     std::vector<prepared_io_slice> prepared_slices;
@@ -383,7 +416,10 @@ exec::semi_future<size_t> ioctx::device_readv_async_io(const io_object& obj,
                                                        ::cuda::stream_ref stream,
                                                        io_priority priority) noexcept
 {
-  if (slices.empty()) return exec::make_semi_future<size_t>(0);
+  if (slices.empty()) {
+    if (auto error = read_admission_error(obj)) return exec::make_semi_future<size_t>(error);
+    return exec::make_semi_future<size_t>(0);
+  }
   try {
     auto const resolved = resolve_priority(priority, io_priority::high);
     std::vector<prepared_io_slice> prepared_slices;
@@ -459,8 +495,26 @@ std::size_t ioctx::host_write(const io_object& obj,
       global_attribution_ledger(_attribution_role).record_disk_spill_write(written);
     }
     return written;
+  } catch (std::system_error const& e) {
+    invalidate_cached(obj.object_path());
+    auto record_err = [&](io_attribution_ledger& target) noexcept {
+      if (e.code() == std::errc::operation_canceled) {
+        target.record_canceled();
+      } else {
+        target.record_error();
+      }
+    };
+    record_err(*_attribution);
+    if (_attribution_role != io_attribution_role::none) {
+      record_err(global_attribution_ledger(_attribution_role));
+    }
+    throw;
   } catch (...) {
     invalidate_cached(obj.object_path());
+    _attribution->record_error();
+    if (_attribution_role != io_attribution_role::none) {
+      global_attribution_ledger(_attribution_role).record_error();
+    }
     throw;
   }
 }

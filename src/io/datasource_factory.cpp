@@ -39,6 +39,8 @@
 #include <cucascade/memory/topology_discovery.hpp>
 #include <cucascade/memory/topology_index.hpp>
 
+#include <sched.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
@@ -65,6 +67,30 @@ cucascade::memory::fixed_size_host_memory_resource* first_host_resource(
   return host_spaces.front()->get_memory_resource_of<cucascade::memory::Tier::HOST>();
 }
 
+/// Intersect a NUMA node's CPU list with the current process affinity mask so
+/// both native @c uring_ioctx and @c kvikio_local_ioctx apply identical CPU
+/// placement rules under @c taskset / container cpusets (R09 A/B symmetry).
+std::vector<int> intersect_with_process_affinity(std::vector<int> const& requested)
+{
+  if (requested.empty()) { return {}; }
+  cpu_set_t mask;
+  CPU_ZERO(&mask);
+  if (::sched_getaffinity(0, sizeof(mask), &mask) != 0) { return {}; }
+  std::vector<int> result;
+  result.reserve(requested.size());
+  for (int const cpu : requested) {
+    if (cpu >= 0 && cpu < CPU_SETSIZE && CPU_ISSET(static_cast<std::size_t>(cpu), &mask)) {
+      result.push_back(cpu);
+    }
+  }
+  if (result.empty()) {
+    CUCASCADE_LOG_WARN(
+      "datasource_factory: NUMA CPU list has empty intersection with process affinity; "
+      "leaving reactor workers unpinned");
+  }
+  return result;
+}
+
 /// One uring device group per GPU-tier memory space of @p rm (none: an empty
 /// result).  A group stages through the HOST space of its GPU's NUMA node and
 /// runs on that node's CPUs; a GPU whose node is unknown, or has no HOST space,
@@ -87,7 +113,7 @@ std::vector<uring::uring_ioctx::device_group> uring_device_groups(
       }
     }
     groups.push_back({gpu,
-                      cucascade::memory::cpus_of_numa_node(numa),
+                      intersect_with_process_affinity(cucascade::memory::cpus_of_numa_node(numa)),
                       std::make_shared<uring::uring_reactor::reactor_context>(cfg, mr)});
   }
   return groups;
@@ -110,7 +136,8 @@ std::vector<uring::kvikio_local_ioctx::device_group> kvikio_device_groups(
         break;
       }
     }
-    groups.push_back({gpu, cucascade::memory::cpus_of_numa_node(numa), mr});
+    groups.push_back(
+      {gpu, intersect_with_process_affinity(cucascade::memory::cpus_of_numa_node(numa)), mr});
   }
   return groups;
 }
@@ -273,7 +300,12 @@ io_context_registry::io_context_registry(
       "backend (cufile.h was not found at configure time)");
   }
 #endif
-  if (!_prefer_cufile && _config.local_read_provider == local_read_provider_type::kvikio &&
+  if (_prefer_cufile && _config.local_read_provider == local_read_provider_type::kvikio) {
+    throw std::invalid_argument(
+      "io_context_registry: local_read_provider::kvikio cannot be combined with "
+      "io_backend::cufile (requires io_backend::native)");
+  }
+  if (_config.local_read_provider == local_read_provider_type::kvikio &&
       !kvikio_local_reads_available()) {
     throw std::invalid_argument(
       "io_context_registry: local_read_provider::kvikio requested, but this cuCascade build was "

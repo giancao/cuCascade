@@ -28,6 +28,10 @@
 
 include(ExternalProject)
 
+if(NOT TARGET rapids_logger::rapids_logger)
+  find_package(rapids_logger REQUIRED CONFIG)
+endif()
+
 set(CUCASCADE_KVIKIO_SOURCE_DIR
     "${PROJECT_SOURCE_DIR}/kvikio/cpp"
     CACHE PATH "Path to KvikIO cpp/ source tree")
@@ -42,6 +46,9 @@ set(CUCASCADE_KVIKIO_DEFINITION "kvikio=cucascade_kvikio")
 set(_kvikio_prefix "${CMAKE_BINARY_DIR}/kvikio-private")
 set(CUCASCADE_KVIKIO_INCLUDE_DIR "${_kvikio_prefix}/include")
 set(_kvikio_archive "${_kvikio_prefix}/lib/libkvikio.a")
+set(CUCASCADE_KVIKIO_ARCHIVE
+    "${_kvikio_archive}"
+    CACHE INTERNAL "Path to private KvikIO static archive")
 set(CUCASCADE_KVIKIO_HEADER_SENTINEL
     "${CUCASCADE_KVIKIO_INCLUDE_DIR}/kvikio/experimental/io_context.hpp")
 
@@ -51,17 +58,20 @@ else()
   set(_kvikio_build_type Release)
 endif()
 
+string(REPLACE ";" "|" _kvikio_prefix_path "${CMAKE_PREFIX_PATH}")
+
 ExternalProject_Add(
   cucascade_kvikio_build
   SOURCE_DIR "${CUCASCADE_KVIKIO_SOURCE_DIR}"
   BINARY_DIR "${CMAKE_BINARY_DIR}/kvikio-private-build"
   INSTALL_DIR "${_kvikio_prefix}"
   BUILD_ALWAYS ON
+  LIST_SEPARATOR "|"
   CMAKE_ARGS
     -DCMAKE_BUILD_TYPE=${_kvikio_build_type}
     -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
     -DCMAKE_INSTALL_LIBDIR=lib
-    "-DCMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH}"
+    "-DCMAKE_PREFIX_PATH=${_kvikio_prefix_path}"
     -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
     -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
     "-DCMAKE_CXX_FLAGS=${CMAKE_CXX_FLAGS} -D${CUCASCADE_KVIKIO_DEFINITION}"
@@ -73,7 +83,9 @@ ExternalProject_Add(
     -DKvikIO_BUILD_NSYS_PLUGIN=OFF
     -DKvikIO_REMOTE_SUPPORT=OFF
     -DKvikIO_IO_URING_SUPPORT=ON
-  BUILD_BYPRODUCTS "${_kvikio_archive}" "${CUCASCADE_KVIKIO_HEADER_SENTINEL}"
+    INSTALL_BYPRODUCTS
+    "${_kvikio_archive}"
+    "${CUCASCADE_KVIKIO_HEADER_SENTINEL}"
   USES_TERMINAL_CONFIGURE ON
   USES_TERMINAL_BUILD ON)
 

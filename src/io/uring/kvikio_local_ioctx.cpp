@@ -18,9 +18,13 @@
 // Compiled with -Dkvikio=cucascade_kvikio (cmake/kvikio_private.cmake): every `kvikio`
 // reference below, and in KvikIO's headers, names the private static copy.
 
+#include "kvikio_test_hooks.hpp"
+
 #include <cucascade/error.hpp>
+#include <cucascade/io/cache/fs_cache.hpp>
 #include <cucascade/io/cache/types.hpp>
 #include <cucascade/io/io_errors.hpp>
+#include <cucascade/io/io_request.hpp>
 #include <cucascade/io/uring/kvikio_local_ioctx.hpp>
 #include <cucascade/io/uring/uring_reactor.hpp>
 #include <cucascade/log/logging.hpp>
@@ -66,24 +70,7 @@ namespace {
 constexpr std::size_t STAGING_BUDGET_BYTES = std::size_t{64} << 20;
 constexpr std::size_t MAX_NUM_SLOTS        = 64;
 
-// Depth counter for KvikIO inline callback / start() frames on the current thread.
-// Whenever > 0, dropping the last shared_ptr to kvikio_local_ioctx must defer
-// destruction onto the lifetime_domain's non-worker reaper thread (R01).
-thread_local std::size_t g_inline_callback_depth = 0;
-
-struct inline_callback_scope_guard {
-  inline_callback_scope_guard() noexcept { ++g_inline_callback_depth; }
-  ~inline_callback_scope_guard() noexcept { --g_inline_callback_depth; }
-  inline_callback_scope_guard(inline_callback_scope_guard const&)            = delete;
-  inline_callback_scope_guard& operator=(inline_callback_scope_guard const&) = delete;
-};
-
-[[nodiscard]] bool in_inline_callback_scope() noexcept { return g_inline_callback_depth > 0; }
-
 std::atomic<std::uint64_t> g_deferred_destroy_count{0};
-std::atomic<void (*)(void*) noexcept> g_chunk_ready_hook{nullptr};
-std::atomic<void*> g_chunk_ready_hook_arg{nullptr};
-std::atomic<void (*)(std::string const&)> g_open_hook{nullptr};
 
 void forward_record(int lvl, char const* message)
 {
@@ -125,10 +112,12 @@ void forward_kvikio_logs() noexcept
   });
 }
 
-[[nodiscard]] std::exception_ptr make_canceled_ptr(char const* what)
-{
+[[nodiscard]] std::exception_ptr make_canceled_ptr(char const* what) noexcept
+try {
   return std::make_exception_ptr(
     std::system_error(std::make_error_code(std::errc::operation_canceled), what));
+} catch (...) {
+  return std::current_exception();
 }
 
 [[nodiscard]] cudaError_t cu_result_to_cuda_error(CUresult code) noexcept
@@ -143,7 +132,6 @@ void forward_kvikio_logs() noexcept
     case CUDA_ERROR_INVALID_DEVICE: return cudaErrorInvalidDevice;
     case CUDA_ERROR_INVALID_CONTEXT: return cudaErrorDeviceUninitialized;
     case CUDA_ERROR_ECC_UNCORRECTABLE: return cudaErrorECCUncorrectable;
-    case CUDA_ERROR_CONTAINED: return cudaErrorContained;
     case CUDA_ERROR_ILLEGAL_ADDRESS: return cudaErrorIllegalAddress;
     case CUDA_ERROR_LAUNCH_TIMEOUT: return cudaErrorLaunchTimeout;
     case CUDA_ERROR_CONTEXT_IS_DESTROYED: return cudaErrorContextIsDestroyed;
@@ -154,11 +142,9 @@ void forward_kvikio_logs() noexcept
     case CUDA_ERROR_INVALID_ADDRESS_SPACE: return cudaErrorInvalidAddressSpace;
     case CUDA_ERROR_INVALID_PC: return cudaErrorInvalidPc;
     case CUDA_ERROR_LAUNCH_FAILED: return cudaErrorLaunchFailure;
-    case CUDA_ERROR_TENSOR_MEMORY_LEAK: return cudaErrorTensorMemoryLeak;
     case CUDA_ERROR_MPS_CLIENT_TERMINATED: return cudaErrorMpsClientTerminated;
     case CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED: return cudaErrorStreamCaptureUnsupported;
     case CUDA_ERROR_STREAM_CAPTURE_INVALIDATED: return cudaErrorStreamCaptureInvalidated;
-    case CUDA_ERROR_EXTERNAL_DEVICE: return cudaErrorExternalDevice;
     case CUDA_ERROR_UNKNOWN: return cudaErrorUnknown;
     default: return static_cast<cudaError_t>(code);
   }
@@ -166,7 +152,7 @@ void forward_kvikio_logs() noexcept
 
 [[nodiscard]] std::exception_ptr translate_exception(std::exception_ptr ep,
                                                      bool context_closed) noexcept
-{
+try {
   if (ep == nullptr) { return nullptr; }
   try {
     std::rethrow_exception(ep);
@@ -178,12 +164,17 @@ void forward_kvikio_logs() noexcept
       cuda_status_error(status,
                         "kvikio_local_ioctx: CUDA driver error (CUresult=" +
                           std::to_string(static_cast<int>(e.code())) + "): " + e.what()));
+  } catch (std::invalid_argument const&) {
+    return ep;
   } catch (std::logic_error const& e) {
     if (context_closed) { return make_canceled_ptr(e.what()); }
     return ep;
   } catch (...) {
     return ep;
   }
+} catch (...) {
+  // Formatting the translated exception can itself run out of memory.
+  return std::current_exception();
 }
 
 [[nodiscard]] bool is_fatal_cuda_error(std::exception_ptr const& ep) noexcept
@@ -192,9 +183,7 @@ void forward_kvikio_logs() noexcept
   try {
     std::rethrow_exception(ep);
   } catch (cucascade::cuda_status_error const& e) {
-    auto const st = e.error_code();
-    return cucascade::terminal_cuda_status(st) || st == cudaErrorECCUncorrectable ||
-           st == cudaErrorContextIsDestroyed;
+    return io::detail::fatal_io_status(e.error_code());
   } catch (...) {
     return false;
   }
@@ -256,8 +245,11 @@ void merge_error(std::exception_ptr& current, std::exception_ptr incoming) noexc
 
 [[nodiscard]] int current_cuda_device()
 {
-  int device = 0;
-  CUCASCADE_CUDA_TRY(cudaGetDevice(&device));
+  int device        = 0;
+  auto const status = cudaGetDevice(&device);
+  if (status != cudaSuccess) {
+    throw cuda_status_error(status, "kvikio_local_ioctx: cudaGetDevice");
+  }
   return device;
 }
 
@@ -273,6 +265,7 @@ struct borrowed_staging_owner {
     cucascade::memory::lifetime_domain* dom) noexcept
     : allocation(std::move(alloc)), domain(dom)
   {
+    if (domain != nullptr) { domain->acquire_borrow(); }
   }
 
   ~borrowed_staging_owner() noexcept
@@ -288,8 +281,11 @@ struct borrowed_staging_owner {
 /// Read-only local file object backed directly by @c kx::IoObject.
 class kvikio_io_object final : public io_object {
  public:
-  kvikio_io_object(std::string path, kx::IoObject handle)
-    : _path(std::move(path)), _handle(std::move(handle)), _size(_handle.size())
+  kvikio_io_object(std::string path, kx::IoObject handle, kvikio_local_ioctx const* owner)
+    : _path(std::move(path)),
+      _handle(std::move(handle)),
+      _size(_handle.size()),
+      _owner(owner->weak_from_this())
   {
     auto const id = _handle.identity();
     if (!id.empty()) {
@@ -305,6 +301,15 @@ class kvikio_io_object final : public io_object {
   [[nodiscard]] std::size_t size() const noexcept override { return _size; }
   [[nodiscard]] bool writable() const noexcept override { return false; }
 
+  [[nodiscard]] std::string_view validation_tag() const noexcept override
+  {
+    return _has_strong_identity ? std::string_view{_identity.version} : std::string_view{};
+  }
+  [[nodiscard]] bool validation_tag_is_strong() const noexcept override
+  {
+    return _has_strong_identity;
+  }
+
   [[nodiscard]] object_identity identity() const override
   {
     if (_has_strong_identity) { return _identity; }
@@ -312,21 +317,32 @@ class kvikio_io_object final : public io_object {
   }
 
   [[nodiscard]] kx::IoObject const& handle() const noexcept { return _handle; }
+  [[nodiscard]] bool owned_by(ioctx const& ctx) const noexcept
+  {
+    auto const owner = ctx.weak_from_this();
+    return !owner.owner_before(_owner) && !_owner.owner_before(owner);
+  }
 
  private:
   std::string _path;
   kx::IoObject _handle;
   std::size_t _size{0};
+  std::weak_ptr<ioctx const> _owner;
   object_identity _identity{};
   bool _has_strong_identity{false};
 };
 
-[[nodiscard]] kvikio_io_object const& as_kvikio(io_object const& object)
+[[nodiscard]] kvikio_io_object const& as_kvikio(io_object const& object,
+                                                kvikio_local_ioctx const* expected_owner)
 {
   auto const* file = dynamic_cast<kvikio_io_object const*>(&object);
   if (file == nullptr) {
     throw std::invalid_argument(
       "kvikio_local_ioctx: io_object was not opened by a kvikio_local_ioctx");
+  }
+  if (expected_owner != nullptr && !file->owned_by(*expected_owner)) {
+    throw std::invalid_argument(
+      "kvikio_local_ioctx: io_object was opened by a different kvikio_local_ioctx");
   }
   return *file;
 }
@@ -340,32 +356,6 @@ struct in_place_from {
 };
 template <class Make>
 in_place_from(Make) -> in_place_from<Make>;
-
-/// Detached receiver for fire-and-forget async `close()` when `shutdown()` is invoked
-/// inside an inline callback frame (rare safety fallback).
-struct detach_close_job {
-  struct receiver {
-    using receiver_concept = stdexec::receiver_t;
-    detach_close_job* job;
-    void set_value() && noexcept { delete job; }
-    void set_error(std::exception_ptr) && noexcept { delete job; }
-    void set_stopped() && noexcept { delete job; }
-  };
-
-  std::shared_ptr<kx::IoContext> ctx;
-  std::optional<stdexec::connect_result_t<kx::DoneSender, receiver>> op;
-
-  static void launch(std::shared_ptr<kx::IoContext> ctx) noexcept
-  {
-    try {
-      auto* job = new detach_close_job{std::move(ctx), std::nullopt};
-      job->op.emplace(
-        in_place_from{[job] { return stdexec::connect(job->ctx->close(), receiver{job}); }});
-      stdexec::start(job->op.value());
-    } catch (...) {
-    }
-  }
-};
 
 struct batch_job;
 
@@ -392,6 +382,7 @@ struct batch_job {
     std::size_t slice_index{0};
     cache::cached_chunk* chunk{nullptr};  ///< non-null for fragmented cache chunks
     bool has_host_target{false};
+    bool submitted{false};
     std::atomic<bool> reported{false};
   };
 
@@ -443,7 +434,7 @@ struct batch_job {
 
   static void on_chunk_ready(std::span<kx::ReadyChunk const> ready, void* user) noexcept
   {
-    inline_callback_scope_guard const guard;
+    io::detail::defer_destroy_scope const guard;
     auto* job                       = static_cast<batch_job*>(user);
     constexpr std::size_t max_batch = 32;
     std::array<cache::cached_chunk*, max_batch> cached{};
@@ -468,6 +459,7 @@ struct batch_job {
       auto const idx = static_cast<std::size_t>(rc.id);
       if (idx >= job->target_count) { continue; }
       auto& t = job->targets[idx];
+      if (!t.submitted) { continue; }
       if (t.reported.exchange(true, std::memory_order_acq_rel)) { continue; }
       if (t.chunk == nullptr) {
         flush_cached();
@@ -481,15 +473,11 @@ struct batch_job {
       cached[cached_count++] = t.chunk;
     }
     flush_cached();
-
-    if (auto* const hook = g_chunk_ready_hook.load(std::memory_order_acquire); hook != nullptr) {
-      hook(g_chunk_ready_hook_arg.load(std::memory_order_relaxed));
-    }
   }
 
   void on_sub_batch_done(std::exception_ptr incoming, bool stopped) noexcept
   {
-    inline_callback_scope_guard const guard;
+    io::detail::defer_destroy_scope const guard;
     if (incoming != nullptr || stopped) {
       bool const closed = ctx_closed != nullptr && ctx_closed->load(std::memory_order_acquire);
       std::exception_ptr translated =
@@ -504,17 +492,19 @@ struct batch_job {
   void finalize() noexcept
   {
     auto keep = std::move(self);
-    std::exception_ptr final_error;
-    {
-      std::lock_guard<std::mutex> lock(err_mtx);
-      final_error = error;
-    }
-    bool const success = (final_error == nullptr);
+    // The last acq_rel decrement observes every writer to error.
+    auto const final_error = std::move(error);
+    bool const success     = (final_error == nullptr);
 
     // Every sub-batch and every on_chunk_ready call strictly happened-before here.
+    // Never publish an unsubmitted target (e.g. past-EOF fragmented chunk) or an
+    // undelivered cache chunk as READY (A-P0-2).
     for (std::size_t i = 0; i < target_count; ++i) {
       auto& t = targets[i];
-      if (!t.reported.exchange(true, std::memory_order_acq_rel)) { complete_target(t, success); }
+      if (!t.reported.exchange(true, std::memory_order_acq_rel)) {
+        bool const target_ok = success && t.submitted && (t.chunk == nullptr);
+        complete_target(t, target_ok);
+      }
     }
 
     if (success) {
@@ -532,7 +522,7 @@ struct batch_job {
     } catch (...) {
       CUCASCADE_LOG_ERROR("kvikio_local_ioctx: failed to fulfill read promise");
     }
-    // `keep` drops here while inline_callback_scope_guard is active, so if
+    // `keep` drops here while io::detail::defer_destroy_scope is active, so if
     // `ctx_keepalive` is the final reference to kvikio_local_ioctx, its custom
     // deleter defers destruction safely to the lifetime_domain reaper thread.
   }
@@ -551,6 +541,18 @@ void sub_batch_receiver::set_stopped() && noexcept { job->on_sub_batch_done(null
 }  // namespace
 
 struct kvikio_local_ioctx::impl {
+  // close() only knows about submitted senders. Cover validation, inline
+  // completions and the interval between successive sub-batch starts too.
+  std::atomic<std::size_t> submitting{0};
+  struct submission_scope {
+    impl* owner{};
+    ~submission_scope()
+    {
+      if (owner && owner->submitting.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        owner->submitting.notify_all();
+      }
+    }
+  };
   std::shared_ptr<kx::IoContext> ctx;
 };
 
@@ -569,6 +571,10 @@ kvikio_local_ioctx::kvikio_local_ioctx(passkey,
     _impl(std::move(pimpl))
 {
   _destroy_node.self = this;
+  _close_node.self   = this;
+  // Pin the owning lifetime_domain (and its reaper thread) alive for the entire
+  // lifetime of every kvikio_local_ioctx, including 0-GPU host-only contexts (R01/R02).
+  if (_lifetime_domain != nullptr) { _lifetime_domain->acquire_borrow(); }
 }
 
 kvikio_local_ioctx::~kvikio_local_ioctx()
@@ -578,14 +584,16 @@ kvikio_local_ioctx::~kvikio_local_ioctx()
   this->pre_destroy();
   shutdown();
   // Destroy kx::IoContext (joins its worker threads, then drops blocks_owner
-  // which returns borrowed staging blocks and decrements lifetime_domain borrows).
+  // which returns borrowed staging blocks and decrements staging borrows).
   _impl.reset();
+  if (_lifetime_domain != nullptr) { _lifetime_domain->release_borrow(); }
 }
 
 void kvikio_local_ioctx::custom_delete(kvikio_local_ioctx* ptr) noexcept
 {
   if (ptr == nullptr) { return; }
-  if (in_inline_callback_scope() && ptr->_lifetime_domain != nullptr) {
+  if (io::detail::in_defer_destroy_scope() && ptr->_lifetime_domain != nullptr &&
+      !ptr->_lifetime_domain->on_reaper_thread()) {
     g_deferred_destroy_count.fetch_add(1, std::memory_order_relaxed);
     ptr->_destroy_node.self    = ptr;
     ptr->_destroy_node.destroy = [](cucascade::memory::deferred_destroy_node* node) noexcept {
@@ -605,7 +613,19 @@ std::shared_ptr<kvikio_local_ioctx> kvikio_local_ioctx::create(
   cucascade::memory::lifetime_domain* domain)
 {
   forward_kvikio_logs();
-  auto* dom = (domain != nullptr) ? domain : &cucascade::memory::lifetime_domain::fallback();
+  auto* dom = domain;
+  if (host_mr != nullptr) {
+    if (auto* mr_domain = host_mr->get_lifetime_domain(); mr_domain != nullptr) {
+      if (dom == nullptr) {
+        dom = mr_domain;
+      } else if (dom != mr_domain) {
+        throw std::invalid_argument(
+          "kvikio_local_ioctx: lifetime_domain does not match host_mr's owning "
+          "memory_reservation_manager");
+      }
+    }
+  }
+  if (dom == nullptr) { dom = &cucascade::memory::lifetime_domain::fallback(); }
   dom->ensure_reaper_started();
 
   std::size_t const block_size = (host_mr != nullptr) ? host_mr->get_block_size() : 0;
@@ -647,16 +667,29 @@ std::shared_ptr<kvikio_local_ioctx> kvikio_local_ioctx::create(
   }
 
   forward_kvikio_logs();
-  auto* dom = (domain != nullptr) ? domain : &cucascade::memory::lifetime_domain::fallback();
-  dom->ensure_reaper_started();
 
-  std::size_t block_size = 0;
+  cucascade::memory::lifetime_domain* dom = domain;
+  std::size_t block_size                  = 0;
   for (auto const& group : groups) {
     if (group.device < 0) {
       throw std::invalid_argument("kvikio_local_ioctx: negative CUDA device id");
     }
     if (group.staging_mr == nullptr) {
       throw std::invalid_argument("kvikio_local_ioctx: device group has null staging_mr");
+    }
+    auto* mr_domain = group.staging_mr->get_lifetime_domain();
+    if (mr_domain == nullptr) {
+      // An inferred domain from another group cannot vouch for a standalone MR.
+      if (domain == nullptr) {
+        throw std::invalid_argument(
+          "kvikio_local_ioctx: standalone staging_mr requires an explicit lifetime_domain");
+      }
+    } else if (dom == nullptr) {
+      dom = mr_domain;
+    } else if (dom != mr_domain) {
+      throw std::invalid_argument(
+        "kvikio_local_ioctx: lifetime_domain does not match staging_mr's owning "
+        "memory_reservation_manager");
     }
     std::size_t const bs = group.staging_mr->get_block_size();
     if (bs == 0 || (bs % IO_BLOCK_SIZE != 0)) {
@@ -669,11 +702,25 @@ std::shared_ptr<kvikio_local_ioctx> kvikio_local_ioctx::create(
       throw std::invalid_argument("kvikio_local_ioctx: device groups differ in staging block size");
     }
   }
+  if (dom == &cucascade::memory::lifetime_domain::fallback()) {
+    throw std::invalid_argument(
+      "kvikio_local_ioctx: GPU staging cannot bind to lifetime_domain::fallback()");
+  }
+  dom->ensure_reaper_started();
 
   std::size_t const slots_per_reader =
     std::clamp<std::size_t>(STAGING_BUDGET_BYTES / block_size, std::size_t{1}, MAX_NUM_SLOTS);
+  if (readers_per_group > std::numeric_limits<std::size_t>::max() / slots_per_reader) {
+    throw std::overflow_error("kvikio_local_ioctx: blocks_per_group overflow");
+  }
   std::size_t const blocks_per_group = readers_per_group * slots_per_reader;
-  std::size_t const bytes_per_group  = blocks_per_group * block_size;
+  if (blocks_per_group > std::numeric_limits<std::size_t>::max() / block_size) {
+    throw std::overflow_error("kvikio_local_ioctx: bytes_per_group overflow");
+  }
+  std::size_t const bytes_per_group = blocks_per_group * block_size;
+  if (readers_per_group > std::numeric_limits<std::size_t>::max() / groups.size()) {
+    throw std::overflow_error("kvikio_local_ioctx: num_reactors overflow");
+  }
 
   kx::IoContextOptions opts{};
   opts.transport                     = kx::TransportPolicy::IO_URING;
@@ -704,15 +751,7 @@ std::shared_ptr<kvikio_local_ioctx> kvikio_local_ioctx::create(
       block_ptrs.push_back(static_cast<void*>(span_blocks[i]));
     }
 
-    dom->acquire_borrow();
-    std::shared_ptr<borrowed_staging_owner> owner;
-    try {
-      owner =
-        std::shared_ptr<borrowed_staging_owner>(new borrowed_staging_owner{std::move(alloc), dom});
-    } catch (...) {
-      dom->release_borrow();
-      throw;
-    }
+    auto owner = std::make_shared<borrowed_staging_owner>(std::move(alloc), dom);
 
     kx::HostStagingOptions staging{};
     staging.budget_bytes = 0;
@@ -770,16 +809,42 @@ void kvikio_local_ioctx::shutdown() noexcept
   std::shared_ptr<kx::IoContext> ctx;
   {
     std::unique_lock<std::shared_mutex> lock(_lifecycle_mtx);
-    if (_state == lifecycle_state::closed) { return; }
     _state = lifecycle_state::closed;
     _closed.store(true, std::memory_order_release);
     if (_impl != nullptr) { ctx = _impl->ctx; }
   }
   if (ctx == nullptr) { return; }
-  if (in_inline_callback_scope()) {
-    detach_close_job::launch(std::move(ctx));
+  if (io::detail::in_defer_destroy_scope()) {
+    // Re-entrant shutdown from inside a reactor worker or inline callback:
+    // hand off close() with zero heap allocations to the lifetime_domain reaper
+    // thread while keeping `this` alive via `_close_node.keepalive` so neither
+    // `kvikio_local_ioctx` nor `kx::IoContext` is ever destroyed on a worker.
+    if (!_close_enqueued.exchange(true, std::memory_order_acq_rel)) {
+      if (auto keepalive = weak_from_this().lock();
+          keepalive != nullptr && _lifetime_domain != nullptr) {
+        _close_node.self      = this;
+        _close_node.keepalive = std::move(keepalive);
+        _close_node.destroy   = [](cucascade::memory::deferred_destroy_node* node) noexcept {
+          auto* holder = static_cast<close_node*>(node);
+          auto pin     = std::move(holder->keepalive);
+          holder->self->shutdown();
+        };
+        _lifetime_domain->enqueue_deferred_destroy(&_close_node);
+      }
+    }
     return;
   }
+  // Pure cache hits never enter the transport. An asynchronous reentrant
+  // close does not own the cache lifecycle: only the explicit closer (or
+  // pre_destroy) drains it. The cache object remains valid until shutdown_cache.
+  if (!_lifetime_domain->on_reaper_thread() && cache()) { cache()->drain_inflight_io(); }
+  for (auto n = _impl->submitting.load(std::memory_order_acquire); n != 0;
+       n      = _impl->submitting.load(std::memory_order_acquire)) {
+    _impl->submitting.wait(n, std::memory_order_acquire);
+  }
+  // Non-worker caller (including the reaper): always wait on KvikIO's idempotent
+  // close() so shutdown() remains a strict drain barrier even after a prior
+  // re-entrant shutdown() from a callback thread.
   try {
     std::ignore = stdexec::sync_wait(ctx->close());
   } catch (std::exception const& e) {
@@ -808,9 +873,6 @@ std::vector<byte_range> kvikio_local_ioctx::align_and_coalesce(
 
 std::shared_ptr<io_object> kvikio_local_ioctx::create_io_object(std::string path)
 {
-  if (auto* const hook = g_open_hook.load(std::memory_order_acquire); hook != nullptr) {
-    hook(path);
-  }
   std::shared_ptr<kx::IoContext> ctx;
   {
     std::shared_lock<std::shared_mutex> lock(_lifecycle_mtx);
@@ -822,10 +884,19 @@ std::shared_ptr<io_object> kvikio_local_ioctx::create_io_object(std::string path
   }
   try {
     auto handle = ctx->open(path);
-    return std::make_shared<kvikio_io_object>(std::move(path), std::move(handle));
+    return std::make_shared<kvikio_io_object>(std::move(path), std::move(handle), this);
   } catch (...) {
     std::rethrow_exception(
       translate_exception(std::current_exception(), _closed.load(std::memory_order_acquire)));
+  }
+}
+
+void kvikio_local_ioctx::validate_read(io_object const& obj) const
+{
+  std::ignore = as_kvikio(obj, this);
+  if (_closed.load(std::memory_order_acquire)) {
+    throw std::system_error(std::make_error_code(std::errc::operation_canceled),
+                            "kvikio_local_ioctx: context is shut down");
   }
 }
 
@@ -833,11 +904,8 @@ std::size_t kvikio_local_ioctx::host_read_io(io_object const& obj,
                                              std::size_t offset,
                                              std::size_t size,
                                              std::uint8_t* dst)
-{
-  auto const& file = as_kvikio(obj);
-  if (size == 0 || offset >= file.size()) { return 0; }
-  if (dst == nullptr) { throw std::invalid_argument("host read destination is null"); }
-  size = std::min(size, file.size() - offset);
+try {
+  auto const& file = as_kvikio(obj, this);
 
   std::shared_ptr<kx::IoContext> ctx;
   {
@@ -848,6 +916,10 @@ std::size_t kvikio_local_ioctx::host_read_io(io_object const& obj,
     }
     ctx = _impl->ctx;
   }
+
+  if (size == 0 || offset >= file.size()) { return 0; }
+  if (dst == nullptr) { throw std::invalid_argument("host read destination is null"); }
+  size = std::min(size, file.size() - offset);
 
   kx::ReadSlice slice{};
   slice.range       = kx::ByteRange{offset, size};
@@ -866,13 +938,19 @@ std::size_t kvikio_local_ioctx::host_read_io(io_object const& obj,
     std::rethrow_exception(
       translate_exception(std::current_exception(), _closed.load(std::memory_order_acquire)));
   }
+} catch (...) {
+  io_attribution_commit{attribution_ledger(), attribution_role()}.commit_failure(
+    std::current_exception());
+  throw;
 }
 
 exec::semi_future<std::size_t> kvikio_local_ioctx::mixed_readv_async_io(
   io_object const& obj, std::vector<prepared_io_slice>&& input_slices) noexcept
 {
-  if (input_slices.empty()) { return exec::make_semi_future<std::size_t>(0); }
-
+  // Empty slices and setup failures can invoke user completions inline, before
+  // there is a batch_job to keep the context alive.
+  io::detail::defer_destroy_scope const guard;
+  auto keepalive        = shared_from_this();
   auto fail_unsubmitted = [](std::vector<prepared_io_slice>& pending) noexcept {
     for (auto& slice : pending) {
       if (slice.on_complete != nullptr) {
@@ -883,8 +961,9 @@ exec::semi_future<std::size_t> kvikio_local_ioctx::mixed_readv_async_io(
   };
 
   std::shared_ptr<batch_job> job;
+  impl::submission_scope submission;
   try {
-    auto const& file = as_kvikio(obj);
+    auto const& file = as_kvikio(obj, this);
 
     std::shared_ptr<kx::IoContext> ctx;
     {
@@ -893,13 +972,20 @@ exec::semi_future<std::size_t> kvikio_local_ioctx::mixed_readv_async_io(
         throw std::system_error(std::make_error_code(std::errc::operation_canceled),
                                 "kvikio_local_ioctx: context is shut down");
       }
-      ctx = _impl->ctx;
+      _impl->submitting.fetch_add(1, std::memory_order_relaxed);
+      submission.owner = _impl.get();
+      ctx              = _impl->ctx;
     }
 
+    if (input_slices.empty()) { return exec::make_semi_future<std::size_t>(0); }
+
+    // An inline EOF callback may drop the last external file handle before
+    // the remaining slices have been connected to their senders.
+    auto const file_owner       = file.shared_from_this();
     std::size_t const file_size = file.size();
 
     job                     = std::make_shared<batch_job>();
-    job->ctx_keepalive      = shared_from_this();
+    job->ctx_keepalive      = std::move(keepalive);
     job->kx_ctx             = std::move(ctx);
     job->ctx_closed         = &_closed;
     job->attribution.ledger = attribution_ledger();
@@ -969,16 +1055,20 @@ exec::semi_future<std::size_t> kvikio_local_ioctx::mixed_readv_async_io(
 
     // 2. Count total targets upfront so target array (containing std::atomic<bool>) is
     //    allocated once with stable addresses.
-    std::size_t total_targets = 0;
+    std::size_t total_targets     = 0;
+    std::size_t total_host_chunks = 0;
     for (auto const& s : job->slices) {
       if (s.is_fragmented()) {
-        total_targets += s.h_buffer.fragments().size();
+        auto const n = s.h_buffer.fragments().size();
+        total_targets += n;
+        total_host_chunks += n;
       } else {
         ++total_targets;
       }
     }
     job->targets      = std::make_unique<batch_job::target[]>(total_targets);
     job->target_count = total_targets;
+    if (total_host_chunks != 0) { job->host_chunks.reserve(total_host_chunks); }
 
     std::vector<batch_job::pending_slice_desc> pending_descs;
     pending_descs.reserve(job->slices.size());
@@ -1006,6 +1096,7 @@ exec::semi_future<std::size_t> kvikio_local_ioctx::mixed_readv_async_io(
         t.slice_index         = si;
         t.chunk               = nullptr;
         t.has_host_target     = s.is_contiguous();
+        t.submitted           = true;
 
         kx::ReadSlice rs{};
         rs.range = kx::ByteRange{L.offset, L.size};
@@ -1044,34 +1135,67 @@ exec::semi_future<std::size_t> kvikio_local_ioctx::mixed_readv_async_io(
       std::vector<chunk_piece> pieces;
       pieces.reserve(frags.size());
 
+      std::size_t prev_end = 0;
       for (auto* chunk : frags) {
         std::size_t const tid = next_target++;
         auto& t               = job->targets[tid];
         t.slice_index         = si;
         t.chunk               = chunk;
         t.has_host_target     = true;
+        t.submitted           = false;
 
         if (chunk == nullptr || chunk->data == nullptr) {
           throw std::invalid_argument("kvikio_local_ioctx: fragmented slice has null chunk/data");
+        }
+        if (chunk->offset > std::numeric_limits<std::size_t>::max() - _staging_block_size) {
+          throw std::overflow_error(
+            "kvikio_local_ioctx: chunk offset + staging_block_size overflow");
         }
         auto const fill             = chunk->state.load().fill();
         auto const [raw_lo, raw_hi] = cache::fill_span(fill, chunk->offset, _staging_block_size);
         std::size_t const lo        = raw_lo;
         std::size_t const hi        = std::min(raw_hi, file_size);
         if (lo >= file_size || hi <= lo) {
-          // Chunk lies wholly past EOF: mark reported=false -> failed at finalize (or fail now).
+          // Chunk lies wholly past EOF or has empty fill: keep submitted=false so
+          // finalize() always reports failure rather than publishing as READY.
           continue;
         }
+        if (!pieces.empty() && lo < prev_end) {
+          throw std::invalid_argument(
+            "kvikio_local_ioctx: fragmented chunks must be sorted and non-overlapping");
+        }
+        prev_end = hi;
+
         std::size_t const chunk_end_offset = chunk->offset + _staging_block_size;
         std::size_t const tail_cap =
           (hi == file_size && chunk_end_offset > lo) ? (chunk_end_offset - lo) : 0;
 
+        t.submitted = true;
         kx::HostChunk hc{};
         hc.range    = kx::ByteRange{lo, hi - lo};
         hc.data     = chunk->data + (lo - chunk->offset);
         hc.id       = static_cast<std::uint64_t>(tid);
         hc.capacity = tail_cap;
         pieces.push_back(chunk_piece{hc, tid});
+      }
+
+      // R04: pure-HOST fragmented slices must cover the entire logical range L
+      // without gaps (dual-target slices fill any gaps via emit_device_gap).
+      if (!s.has_device_request()) {
+        if (pieces.empty() || pieces.front().hc.range.offset > L.offset ||
+            pieces.back().hc.range.end() < L.end()) {
+          throw std::invalid_argument(
+            "kvikio_local_ioctx: pure-HOST fragmented slice does not cover requested range");
+        }
+        for (std::size_t p = 1; p < pieces.size(); ++p) {
+          std::size_t const gap_lo = pieces[p - 1].hc.range.end();
+          std::size_t const gap_hi = pieces[p].hc.range.offset;
+          if (gap_lo < gap_hi && gap_lo < L.end() && gap_hi > L.offset) {
+            throw std::invalid_argument(
+              "kvikio_local_ioctx: pure-HOST fragmented slice has uncovered gap in requested "
+              "range");
+          }
+        }
       }
 
       auto emit_device_gap = [&](std::size_t gap_lo, std::size_t gap_hi) {
@@ -1100,7 +1224,8 @@ exec::semi_future<std::size_t> kvikio_local_ioctx::mixed_readv_async_io(
         emit_device_gap(L.offset, pieces.front().hc.range.offset);
       }
 
-      std::size_t run_begin = 0;
+      bool slice_strict_subrange = false;
+      std::size_t run_begin      = 0;
       while (run_begin < pieces.size()) {
         std::size_t run_end = run_begin + 1;
         while (run_end < pieces.size() &&
@@ -1128,7 +1253,7 @@ exec::semi_future<std::size_t> kvikio_local_ioctx::mixed_readv_async_io(
             rs.device_buffer = s.d_buffer.data + (dev_lo - L.offset);
             if (dev_lo != run_lo || dev_hi != run_hi) {
               rs.device_range = kx::ByteRange{dev_lo, dev_hi - dev_lo};
-              ++job->attribution.dual_strict_subrange_slices;
+              if (!s.is_prefetch) { slice_strict_subrange = true; }
             }
           }
         }
@@ -1143,6 +1268,7 @@ exec::semi_future<std::size_t> kvikio_local_ioctx::mixed_readv_async_io(
         if (run_end < pieces.size()) { emit_device_gap(run_hi, pieces[run_end].hc.range.offset); }
         run_begin = run_end;
       }
+      if (slice_strict_subrange) { ++job->attribution.dual_strict_subrange_slices; }
 
       if (pieces.back().hc.range.end() < L.end()) {
         emit_device_gap(pieces.back().hc.range.end(), L.end());
@@ -1158,31 +1284,47 @@ exec::semi_future<std::size_t> kvikio_local_ioctx::mixed_readv_async_io(
     }
 
     // 5. Group descriptors by (has_device, device_id, stream, priority) while preserving order.
-    std::vector<sub_batch_key> group_keys;
-    std::vector<std::vector<std::size_t>> group_indices;
-    for (std::size_t i = 0; i < pending_descs.size(); ++i) {
-      auto const& k = pending_descs[i].key;
-      std::size_t g = 0;
-      for (; g < group_keys.size(); ++g) {
-        if (group_keys[g] == k) { break; }
-      }
-      if (g == group_keys.size()) {
-        group_keys.push_back(k);
-        group_indices.emplace_back();
-      }
-      group_indices[g].push_back(i);
-    }
-
     job->ordered_slices.reserve(pending_descs.size());
-    for (std::size_t g = 0; g < group_keys.size(); ++g) {
-      std::size_t const off = job->ordered_slices.size();
-      for (std::size_t const idx : group_indices[g]) {
-        job->ordered_slices.push_back(pending_descs[idx].slice);
+    bool homogeneous = true;
+    for (std::size_t i = 1; i < pending_descs.size(); ++i) {
+      if (!(pending_descs[i].key == pending_descs[0].key)) {
+        homogeneous = false;
+        break;
+      }
+    }
+    if (!pending_descs.empty() && homogeneous) {
+      for (auto const& desc : pending_descs) {
+        job->ordered_slices.push_back(desc.slice);
       }
       auto& sb         = job->sub_batches.emplace_back();
-      sb.key           = group_keys[g];
-      sb.slices_offset = off;
-      sb.slices_count  = group_indices[g].size();
+      sb.key           = pending_descs[0].key;
+      sb.slices_offset = 0;
+      sb.slices_count  = pending_descs.size();
+    } else if (!pending_descs.empty()) {
+      std::vector<sub_batch_key> group_keys;
+      std::vector<std::vector<std::size_t>> group_indices;
+      for (std::size_t i = 0; i < pending_descs.size(); ++i) {
+        auto const& k = pending_descs[i].key;
+        std::size_t g = 0;
+        for (; g < group_keys.size(); ++g) {
+          if (group_keys[g] == k) { break; }
+        }
+        if (g == group_keys.size()) {
+          group_keys.push_back(k);
+          group_indices.emplace_back();
+        }
+        group_indices[g].push_back(i);
+      }
+      for (std::size_t g = 0; g < group_keys.size(); ++g) {
+        std::size_t const off = job->ordered_slices.size();
+        for (std::size_t const idx : group_indices[g]) {
+          job->ordered_slices.push_back(pending_descs[idx].slice);
+        }
+        auto& sb         = job->sub_batches.emplace_back();
+        sb.key           = group_keys[g];
+        sb.slices_offset = off;
+        sb.slices_count  = group_indices[g].size();
+      }
     }
 
     if (job->sub_batches.empty()) {
@@ -1215,16 +1357,9 @@ exec::semi_future<std::size_t> kvikio_local_ioctx::mixed_readv_async_io(
     job->pending_batches.store(job->sub_batches.size(), std::memory_order_release);
     job->self = job;
 
-    // Guard start() so a synchronous inline terminal completion that drops the last
-    // shared_ptr to kvikio_local_ioctx defers teardown safely (R01). Keep `job`
-    // alive across the entire loop so sub_batches remains valid even if all
-    // sub-batches finish before the loop exits.
-    {
-      inline_callback_scope_guard const guard;
-      for (auto& sb : job->sub_batches) {
-        stdexec::start(sb.op.value());
-      }
-      job.reset();
+    // Keep job alive even when every sender completes inside start().
+    for (auto& sb : job->sub_batches) {
+      stdexec::start(sb.op.value());
     }
     return future;
   } catch (...) {
@@ -1233,32 +1368,29 @@ exec::semi_future<std::size_t> kvikio_local_ioctx::mixed_readv_async_io(
     if (job != nullptr) {
       fail_unsubmitted(job->slices);
       job->attribution.commit_failure(translated);
+    } else {
+      io_attribution_commit attr{};
+      attr.ledger = attribution_ledger();
+      attr.role   = attribution_role();
+      attr.commit_failure(translated);
     }
     fail_unsubmitted(input_slices);
     return exec::make_semi_future<std::size_t>(std::move(translated));
   }
 }
 
-std::uint64_t kvikio_local_ioctx::test_hooks::deferred_destroy_count() noexcept
+namespace test_hooks {
+
+std::uint64_t kvikio_deferred_destroy_count() noexcept
 {
   return g_deferred_destroy_count.load(std::memory_order_acquire);
 }
 
-void kvikio_local_ioctx::test_hooks::reset_counters() noexcept
+void reset_kvikio_counters() noexcept
 {
   g_deferred_destroy_count.store(0, std::memory_order_release);
 }
 
-void kvikio_local_ioctx::test_hooks::set_on_chunk_ready_hook(void (*hook)(void*) noexcept,
-                                                             void* arg) noexcept
-{
-  g_chunk_ready_hook_arg.store(arg, std::memory_order_relaxed);
-  g_chunk_ready_hook.store(hook, std::memory_order_release);
-}
-
-void kvikio_local_ioctx::test_hooks::set_open_hook(void (*hook)(std::string const&)) noexcept
-{
-  g_open_hook.store(hook, std::memory_order_release);
-}
+}  // namespace test_hooks
 
 }  // namespace cucascade::io::uring

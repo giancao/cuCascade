@@ -18,8 +18,10 @@
 // End-to-end local read-path tests for kvikio_local_ioctx + fs_cache + datasource.
 
 #include "cache_test_fixture.hpp"
+#include "utils/cuda_test_utils.hpp"
 
 #include <cucascade/cudf/datasource.hpp>
+#include <cucascade/cudf/disk_io_context.hpp>
 #include <cucascade/io/cache/fs_cache.hpp>
 #include <cucascade/io/config.hpp>
 #include <cucascade/io/datasource_factory.hpp>
@@ -28,6 +30,9 @@
 #include <cucascade/io/uring/kvikio_local_ioctx.hpp>
 #include <cucascade/memory/memory_reservation_manager.hpp>
 #include <cucascade/memory/reservation_manager_configurator.hpp>
+
+#include <rmm/cuda_stream.hpp>
+#include <rmm/device_buffer.hpp>
 
 #include <cuda_runtime_api.h>
 
@@ -43,6 +48,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 using cucascade::io::datasource;
@@ -261,6 +267,39 @@ TEST_CASE("kvikio local provider dual-target fs_cache fill, reuse, and identity 
   REQUIRE(cudaFree(d_out) == cudaSuccess);
 }
 
+TEST_CASE("mixed hit and miss count one failed cache copy even if the backend succeeds",
+          "[kvikio][uring][cache][cudf]")
+{
+  bool const fail_backend = GENERATE(false, true);
+  kvikio_factory_fixture fixture{true};
+  auto& cache      = *fixture.context->cache();
+  auto const chunk = cache.chunk_size();
+  scratch_file const file{2 * chunk};
+  auto obj = fixture.context->open_io_object(file.path());
+  datasource reader{fixture.context, obj};
+  advise(reader, chunk);
+  rmm::cuda_stream stream;
+  rmm::device_buffer out(2 * chunk, stream);
+  auto* dst = static_cast<std::uint8_t*>(out.data());
+  REQUIRE(reader.device_read_async(0, chunk, dst, stream).get() == chunk);
+  auto const before = fixture.context->attribution_snapshot();
+  REQUIRE(before.dual_target_bytes == chunk);
+  auto const role   = fixture.context->attribution_role();
+  auto const global = cucascade::io::global_attribution_snapshot(role);
+
+  // Reject only the copy of the warm first chunk. The second uses KvikIO.
+  int device;
+  REQUIRE(cudaGetDevice(&device) == cudaSuccess);
+  cucascade::io::cache::fs_cache_test_access::detach_copy_lane(cache, stream.value(), device);
+  if (fail_backend) { std::filesystem::resize_file(file.path(), chunk); }
+  CHECK_THROWS(fixture.context->device_read_async(*obj, 0, 2 * chunk, dst, stream).get());
+  auto const delta = fixture.context->attribution_snapshot() - before;
+  CHECK(delta.cache_hit_bytes == 0);
+  CHECK(delta.scan_backend_bytes() == (fail_backend ? 0 : chunk));
+  CHECK(delta.error_count == 1);
+  CHECK((cucascade::io::global_attribution_snapshot(role) - global).error_count == 1);
+}
+
 TEST_CASE("kvikio local provider file truncated after open fails cache fill cleanly",
           "[kvikio][uring][cache][cudf]")
 {
@@ -289,4 +328,118 @@ TEST_CASE("kvikio local provider file truncated after open fails cache fill clea
 
   reader.reset();
   fixture.reset();
+}
+
+TEST_CASE("native dual-target telemetry symmetry and DISK spill isolation alongside kvikio",
+          "[kvikio][uring][cache][cudf]")
+{
+  // A-P2-2: native provider also counts dual_target_strict_subrange_slices symmetrically.
+  {
+    kvikio_factory_fixture native_fix{/*with_cache=*/true, local_read_provider_type::native};
+    auto const chunk = native_fix.context->cache()->chunk_size();
+    auto const bytes = 2 * chunk + 12345;
+    scratch_file const file{bytes};
+
+    auto obj = native_fix.context->open_io_object(file.path());
+    datasource ds{native_fix.context, obj};
+    advise(ds, bytes);
+
+    std::size_t const req_off  = 333;
+    std::size_t const req_size = bytes - req_off;
+    void* d_out                = nullptr;
+    REQUIRE(cudaMalloc(&d_out, req_size) == cudaSuccess);
+    REQUIRE(ds.device_read_async(req_off,
+                                 req_size,
+                                 static_cast<std::uint8_t*>(d_out),
+                                 ::cuda::stream_ref{cudaStream_t{nullptr}})
+              .get() == req_size);
+    REQUIRE(cudaFree(d_out) == cudaSuccess);
+
+    auto const snap = native_fix.context->attribution_snapshot();
+    CHECK(snap.dual_target_bytes == req_size);
+    CHECK(snap.dual_target_merged_slices >= 1);
+    CHECK(snap.dual_target_strict_subrange_slices >= 1);
+  }
+
+  // B-P2-5 & A-P1-5: DISK spill context stays native writable uring_ioctx with disk_spill role
+  // and attributes host_read_uncached alongside a kvikio scan context.
+  {
+    kvikio_factory_fixture kv_fix{/*with_cache=*/false, local_read_provider_type::kvikio};
+    auto disk_ctx = cucascade::make_disk_io_context();
+    REQUIRE(disk_ctx != nullptr);
+    CHECK(disk_ctx->supports_write());
+    CHECK(disk_ctx->attribution_role() == io_attribution_role::disk_spill);
+    CHECK(kv_fix.context->attribution_role() == io_attribution_role::scan_kvikio);
+    CHECK_FALSE(kv_fix.context->supports_write());
+
+    scratch_file const spill_file{4096};
+    auto spill_obj = disk_ctx->open_io_object(spill_file.path());
+    std::vector<std::uint8_t> hdr(128, 0);
+    REQUIRE(disk_ctx->host_read_uncached(*spill_obj, 0, hdr.size(), hdr.data()) == hdr.size());
+    CHECK(holds_file_bytes(hdr.data(), 0, hdr.size()));
+
+    auto const disk_snap = disk_ctx->attribution_snapshot();
+    CHECK(disk_snap.disk_spill_read_bytes == hdr.size());
+    CHECK(disk_snap.host_read_io_calls == 1);
+    CHECK(disk_snap.host_read_io_bytes == hdr.size());
+    disk_ctx->shutdown();
+  }
+}
+
+TEST_CASE("fs_cache default streams hold pins and future until event completion (B01)",
+          "[kvikio][uring][cache][cudf]")
+{
+  using namespace std::chrono_literals;
+  auto fixture = std::make_unique<kvikio_factory_fixture>(true, local_read_provider_type::kvikio);
+  auto& cache  = *fixture->context->cache();
+  auto const chunk = cache.chunk_size();
+  scratch_file const file{chunk};
+  auto obj = fixture->context->open_io_object(file.path());
+
+  rmm::cuda_stream setup_stream;
+  rmm::device_buffer out(chunk, setup_stream);
+  auto* dst = static_cast<std::uint8_t*>(out.data());
+  {
+    datasource reader{fixture->context, obj};
+    advise(reader, chunk);
+    REQUIRE(reader.device_read_async(0, chunk, dst, setup_stream).get() == chunk);
+  }
+  REQUIRE(cudaMemsetAsync(dst, 0xCC, chunk, setup_stream.value()) == cudaSuccess);
+  setup_stream.synchronize();
+
+  auto const chunks =
+    cucascade::io::cache::fs_cache_test_access::materialised_chunks(cache, *obj, 0, chunk);
+  REQUIRE(chunks.size() == 1);
+
+  // PTDS varies by thread and legacy varies by CUDA context. Both must
+  // retire by their own event, even if the calling translation unit uses PTDS.
+  auto const stream = GENERATE(cudaStreamPerThread, cudaStreamLegacy);
+  using access      = cucascade::io::cache::fs_cache_test_access;
+  struct reset_override {
+    cucascade::io::cache::fs_cache& cache;
+    ~reset_override() { access::set_event_query_override(cache, cudaSuccess); }
+  } reset{cache};
+  access::set_event_query_override(cache, cudaErrorInvalidValue);
+  cucascade::test::stream_gate gate{stream};
+  gate.arm();
+  gate.release_after(5s);
+  REQUIRE(gate.wait_entered(5s));
+  auto fut = fixture->context->device_read_async(*obj, 0, chunk, dst, ::cuda::stream_ref{stream});
+  std::this_thread::sleep_for(150ms);
+  CHECK_FALSE(fut.is_ready());
+  CHECK(chunks[0]->state.get_pin_count() >= 1);
+
+  // A callback lane keyed only by the sentinel would retire at this point.
+  // No event query has yet proved completion to the cache.
+  gate.release();
+  REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+  std::this_thread::sleep_for(50ms);
+  CHECK_FALSE(fut.is_ready());
+  CHECK(chunks[0]->state.get_pin_count() >= 1);
+  access::set_event_query_override(cache, cudaSuccess);
+  REQUIRE(std::move(fut).get(5s) == chunk);
+  CHECK(chunks[0]->state.get_pin_count() == 0);
+  std::vector<std::uint8_t> verify(chunk, 0);
+  REQUIRE(cudaMemcpy(verify.data(), dst, chunk, cudaMemcpyDeviceToHost) == cudaSuccess);
+  CHECK(holds_file_bytes(verify.data(), 0, chunk));
 }

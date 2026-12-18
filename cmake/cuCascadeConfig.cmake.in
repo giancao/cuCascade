@@ -43,6 +43,10 @@ if(cuCascade_io_FOUND AND ("io" IN_LIST cuCascade_FIND_COMPONENTS
   find_dependency(PkgConfig REQUIRED)
   pkg_check_modules(LIBURING REQUIRED IMPORTED_TARGET liburing)
   find_dependency(OpenSSL REQUIRED)
+  if(@CUCASCADE_BUILD_STATIC_LIBS@ AND @CUCASCADE_ENABLE_KVIKIO_LOCAL_READS@
+     AND NOT TARGET rapids_logger::rapids_logger)
+    find_dependency(rapids_logger REQUIRED CONFIG)
+  endif()
 
   # Best-effort check that the moodycamel headers the installed io headers
   # include are reachable. They are not shipped (the consumer provides the same

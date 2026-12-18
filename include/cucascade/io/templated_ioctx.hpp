@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cucascade/exec/semi_future.hpp>
+#include <cucascade/io/cache/types.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/io_request.hpp>
 #include <cucascade/io/types.hpp>
@@ -744,8 +745,25 @@ class templated_ioctx : public ioctx {
             commit.prefetch_bytes += slice.size();
           } else if (slice.has_host_request() && slice.has_device_request()) {
             commit.dual_target_bytes += slice.size();
-            if (slice.is_fragmented() && slice.h_buffer.fragments().size() > 1) {
-              ++commit.dual_merged_slices;
+            if (slice.is_fragmented()) {
+              auto const frags = slice.h_buffer.fragments();
+              if (frags.size() > 1) { ++commit.dual_merged_slices; }
+              auto const chunk_bytes = this->staging_block_size();
+              if (chunk_bytes != 0 && !frags.empty()) {
+                std::size_t const file_sz = typed.size();
+                for (auto* chunk : frags) {
+                  if (chunk == nullptr) { continue; }
+                  auto const [raw_lo, raw_hi] =
+                    cache::fill_span(chunk->state.load().fill(), chunk->offset, chunk_bytes);
+                  std::size_t const hi = std::min(raw_hi, file_sz);
+                  if (raw_lo < file_sz && hi > raw_lo && raw_lo < slice.rng.end() &&
+                      hi > slice.rng.offset &&
+                      (raw_lo < slice.rng.offset || hi > slice.rng.end())) {
+                    ++commit.dual_strict_subrange_slices;
+                    break;
+                  }
+                }
+              }
             }
           } else if (slice.has_device_request()) {
             commit.demand_device_bytes += slice.size();
