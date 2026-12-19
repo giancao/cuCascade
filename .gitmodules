@@ -1,0 +1,4 @@
+[submodule "kvikio"]
+	path = kvikio
+	url = https://github.com/giancao/kvikio.git
+	branch = io-uring-2-gpu-read

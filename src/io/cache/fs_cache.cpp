@@ -113,6 +113,19 @@ struct cache_generation {
 namespace {
 using size_terminal = exec::invocable<void(exec::try_t<std::size_t>&&) &&>;
 
+/// Ensure @p vec can append @p extra elements without reallocating, growing geometrically so
+/// repeated per-slice reservations stay amortized O(N) instead of O(N^2).
+template <typename T>
+void reserve_additional(std::vector<T>& vec, std::size_t extra)
+{
+  if (extra <= vec.capacity() - vec.size()) { return; }
+  auto const needed  = vec.size() + extra;
+  auto const doubled = vec.capacity() <= std::numeric_limits<std::size_t>::max() / 2
+                         ? vec.capacity() * 2
+                         : std::numeric_limits<std::size_t>::max();
+  vec.reserve(std::max(needed, doubled));
+}
+
 [[nodiscard]] bool resident_covers(cached_chunk const& chunk,
                                    chunk_fill const& required,
                                    std::size_t chunk_size) noexcept
@@ -341,12 +354,16 @@ struct fs_cache::cached_copy_retirement {
   std::shared_ptr<cache_generation> generation;
   std::shared_ptr<exec::completion_controller::slot> lifetime;
   std::shared_ptr<grouped_coordinator> coordinator;
-  std::latch published{1};
+  std::shared_ptr<io_attribution_ledger> attribution;
+  io_attribution_role attribution_role{io_attribution_role::none};
+  std::uint64_t hit_bytes{0};
   std::atomic<bool> finished{false};
   bool pins_released{false};
-  /// Set (before @ref signal_published) when the copies were retired by their
+  int device{-1};
+  cudaError_t copy_status{cudaSuccess};
+  /// Set when the copies are retired by their
   /// own event rather than a stream lane; see retire_pins_after_stream.
-  std::unique_ptr<cucascade::cuda::cuda_event> copies_done;
+  std::optional<cucascade::cuda::cuda_event> copies_done;
 
   ~cached_copy_retirement() { release_pins(); }
 
@@ -359,40 +376,59 @@ struct fs_cache::cached_copy_retirement {
     pins_released = true;
   }
 
-  void signal_published() noexcept
+  static cudaError_t copy_result(cudaError_t enqueue, cudaError_t completion) noexcept
   {
-    if (!published.try_wait()) { published.count_down(); }
+    return enqueue == cudaSuccess || io::detail::fatal_io_status(completion) ? completion : enqueue;
   }
 
-  /// Wait for a lane-retired request (see fs_cache::wait_for_retirement for
-  /// one retired by its own event).
-  void wait_and_finish(exec::cuda_event_completion_poll& poll) noexcept
+  /// Wait until work queued on @p stream is proven finished (cudaSuccess) or
+  /// the CUDA context is terminally dead, matching native uring_reactor::drain_stream.
+  /// Preserves the first non-terminal sync failure if the stream later drains.
+  [[nodiscard]] static cudaError_t drain_stream_until_stopped(cudaStream_t stream) noexcept
   {
-    while (!finished.load(std::memory_order_acquire)) {
-      switch (poll.wait_for_progress()) {
-        case exec::cuda_event_completion_poll::progress::made: break;
-        case exec::cuda_event_completion_poll::progress::none:
-          // Another drainer may have popped our callback and be immediately
-          // about to invoke it outside the lane lock.
-          std::this_thread::yield();
-          break;
-        case exec::cuda_event_completion_poll::progress::undelivered:
-          std::ignore = poll.fail_all(cudaErrorUnknown);
-          break;
-      }
+    auto status              = cudaStreamSynchronize(stream);
+    auto const initial_error = status;
+    while (status != cudaSuccess && !cucascade::terminal_cuda_status(status)) {
+      std::ignore = cudaGetLastError();
+      std::this_thread::sleep_for(std::chrono::milliseconds{20});
+      status = cudaStreamQuery(stream);
     }
+    std::ignore = cudaGetLastError();
+    if (cucascade::terminal_cuda_status(status)) { return status; }
+    return initial_error;
   }
 
+  /// Precondition: every caller must prove DMA stop (cudaSuccess or a terminal
+  /// CUDA status) before calling finish(). Neither HOST chunk pins nor caller
+  /// DEVICE destination futures are released while DMA could still run.
   void finish(cudaError_t status) noexcept
   {
+    io::detail::defer_destroy_scope const guard;
     if (finished.exchange(true, std::memory_order_acq_rel)) { return; }
+    // A continuation may destroy its CUDA context as soon as the future is ready.
+    copies_done.reset();
     release_pins();
     generation.reset();
     if (status == cudaSuccess) {
+      if (hit_bytes != 0 && attribution != nullptr) {
+        attribution->record_cache_hit(hit_bytes);
+        if (attribution_role != io_attribution_role::none) {
+          global_attribution_ledger(attribution_role).record_cache_hit(hit_bytes);
+        }
+      }
       coordinator->on_complete();
-    } else {
-      coordinator->report_error(status);
+      return;
     }
+    coordinator->report_error(status);
+  }
+
+  void finish_exception(std::exception_ptr err) noexcept
+  {
+    io::detail::defer_destroy_scope const guard;
+    if (finished.exchange(true, std::memory_order_acq_rel)) { return; }
+    release_pins();
+    generation.reset();
+    coordinator->report_error(std::move(err));
   }
 };
 
@@ -603,8 +639,9 @@ void fs_cache::drain_inflight_io() noexcept
   std::latch drained{1};
   // Armed before close(), so both orderings land exactly once: with no IO
   // outstanding the callback runs inline on close(), otherwise the last slot to
-  // drop fires it from its IO thread.
-  auto subscription = _inflight_io.on_completion([&drained] { drained.count_down(); });
+  // drop fires it from its IO thread.  Stack-allocated stop_callback avoids any
+  // heap allocation inside this noexcept teardown path (R02).
+  std::stop_callback subscription(_inflight_io.stop_token(), [&drained] { drained.count_down(); });
   {
     std::lock_guard lock(_inflight_io_mtx);
     _inflight_io.close();
@@ -614,37 +651,40 @@ void fs_cache::drain_inflight_io() noexcept
 
 void fs_cache::reclaim_all_chunks() noexcept
 {
+  // Zero-allocation teardown (R02): swap maps out under _map_mtx, then reclaim
+  // and release generations outside _map_mtx / _retire_mtx so neither map
+  // destruction nor generation_deleter (which acquires *_retire_mtx) allocates
+  // or deadlocks.
   std::size_t stuck = 0;
-  std::vector<std::shared_ptr<cache_generation>> current;
+  decltype(_file_cache) dropped_files;
+  decltype(_generations_by_path) dropped_paths;
   {
     std::unique_lock lk(_map_mtx);
-    std::unique_lock glk(*_retire_mtx);
-    for (auto& [_, generation] : _file_cache) {
-      std::unique_lock elk(generation->mtx);
-      // Ignoring subscribers is safe here: no query can be concurrently
-      // executing while a cache is reset/torn down. mark_evicting() still
-      // unconditionally refuses a chunk with an active pin, so this can
-      // never pull a buffer out from under a live reader.
-      stuck += reclaim_chunk_buffers(*generation, *_pool, /*only_unsubscribed=*/false).stuck;
-      current.push_back(std::move(generation));
-    }
-    // Retired generations are out of _file_cache but may still be held by a
-    // reader of the old version; reclaim them too rather than leaving their
-    // buffers checked out until that reader lets go.  Holding them in
-    // `current` keeps their deleter (which takes _retire_mtx) from running here.
-    for (auto& [_, family] : _generations_by_path) {
-      for (auto const& weak : family) {
-        auto generation = weak.lock();
-        if (!generation || !generation->retired.load(std::memory_order_acquire)) { continue; }
-        std::unique_lock elk(generation->mtx);
-        stuck += reclaim_chunk_buffers(*generation, *_pool, /*only_unsubscribed=*/false).stuck;
-        current.push_back(std::move(generation));
-      }
-    }
-    _file_cache.clear();
-    _generations_by_path.clear();
+    dropped_files.swap(_file_cache);
+    dropped_paths.swap(_generations_by_path);
   }
-  current.clear();
+  for (auto& [_, generation] : dropped_files) {
+    if (!generation) { continue; }
+    std::unique_lock elk(generation->mtx);
+    // Ignoring subscribers is safe here: no query can be concurrently
+    // executing while a cache is reset/torn down. mark_evicting() still
+    // unconditionally refuses a chunk with an active pin, so this can
+    // never pull a buffer out from under a live reader.
+    stuck += reclaim_chunk_buffers(*generation, *_pool, /*only_unsubscribed=*/false).stuck;
+  }
+  // Retired generations are out of _file_cache but may still be held by a
+  // reader of the old version; reclaim them too rather than leaving their
+  // buffers checked out until that reader lets go.
+  for (auto& [_, family] : dropped_paths) {
+    for (auto const& weak : family) {
+      auto generation = weak.lock();
+      if (!generation || !generation->retired.load(std::memory_order_acquire)) { continue; }
+      std::unique_lock elk(generation->mtx);
+      stuck += reclaim_chunk_buffers(*generation, *_pool, /*only_unsubscribed=*/false).stuck;
+    }
+  }
+  dropped_files.clear();
+  dropped_paths.clear();
   if (stuck > 0) {
     CUCASCADE_LOG_WARN(
       "[fs_cache] {} chunk(s) still pinned at cache teardown; their buffers were not "
@@ -662,7 +702,7 @@ fs_cache::~fs_cache()
   // to have run before any of it is torn down.
   drain_inflight_io();
   _evictor_thread.join();
-  // A synchronous eviction request queued behind the stop sentinel must not
+  // A synchronous eviction request queued during shutdown must not
   // leave its caller parked after the worker exits.
   drain_and_abandon(_eviction_queue);
 
@@ -1295,12 +1335,9 @@ exec::semi_future<std::size_t> fs_cache::host_read_async(const io_object& obj,
                                                          cache_handle* handle,
                                                          io_priority priority)
 {
-  if (size == 0) { return exec::make_semi_future<std::size_t>(0); }
-  if (dst == nullptr) {
-    return exec::make_semi_future<std::size_t>(
-      std::make_exception_ptr(std::invalid_argument("host read destination is null")));
+  if (size == 0 || offset >= obj.size()) {
+    return host_read_ranges_async(obj, {}, handle, priority);
   }
-  if (offset >= obj.size()) { return exec::make_semi_future<std::size_t>(0); }
   size = std::min(size, obj.size() - offset);
   slice request{offset, size, dst};
   return host_read_ranges_async(obj,
@@ -1325,6 +1362,9 @@ exec::semi_future<std::size_t> fs_cache::host_read_ranges_async(const io_object&
                                                                 cache_handle* handle,
                                                                 io_priority priority)
 {
+  if (auto error = _io_ctx->read_admission_error(obj)) {
+    return exec::make_semi_future<std::size_t>(error);
+  }
   if (requests.empty()) { return exec::make_semi_future<std::size_t>(0); }
 
   struct hit_copy {
@@ -1371,6 +1411,8 @@ exec::semi_future<std::size_t> fs_cache::host_read_ranges_async(const io_object&
       // names into the caller's buffer by the chunk's place in the request, so it needs nothing
       // of the slice that carried it.
       std::shared_ptr<prepared_io_completion> fill_completion;
+      reserve_additional(hits, chunks.size());
+      reserve_additional(claimed, chunks.size());
 
       for (std::size_t position = 0; position < positions; ++position) {
         auto const off = first + position * _chunk_size;
@@ -1456,6 +1498,7 @@ exec::semi_future<std::size_t> fs_cache::host_read_ranges_async(const io_object&
       result_future    = coordinator->get_future();
       size_terminal terminal{
         [coordinator, owner = generation](exec::try_t<std::size_t>&& result) mutable noexcept {
+          io::detail::defer_destroy_scope const guard;
           owner.reset();
           if (result.has_exception()) {
             coordinator->report_error(std::move(result).exception());
@@ -1473,13 +1516,16 @@ exec::semi_future<std::size_t> fs_cache::host_read_ranges_async(const io_object&
 
     // Dispatch first, then satisfy resident pieces while the backend is already
     // filling the misses. A read pin keeps each source stable for the memcpy.
+    std::uint64_t host_hit_bytes = 0;
     for (auto const& copy : hits) {
       std::memcpy(copy.dst,
                   copy.chunk->data + (copy.requested.offset - copy.chunk->offset),
                   copy.requested.size);
+      host_hit_bytes += copy.requested.size;
       copy.chunk->state.release_read();
     }
     hits.clear();
+    if (host_hit_bytes != 0 && _io_ctx != nullptr) { _io_ctx->record_cache_hit(host_hit_bytes); }
 
     _counters.hits.fetch_add(n_hits, std::memory_order_relaxed);
     _counters.h2d.fetch_add(n_loads, std::memory_order_relaxed);
@@ -1506,12 +1552,9 @@ exec::semi_future<std::size_t> fs_cache::device_read_async(const io_object& obj,
                                                            cache_handle* handle,
                                                            io_priority priority)
 {
-  if (size == 0) { return exec::make_semi_future<std::size_t>(0); }
-  if (dst == nullptr) {
-    return exec::make_semi_future<std::size_t>(
-      std::make_exception_ptr(std::invalid_argument("device read destination is null")));
+  if (size == 0 || offset >= obj.size()) {
+    return device_read_ranges_async(obj, {}, stream, handle, priority);
   }
-  if (offset >= obj.size()) { return exec::make_semi_future<std::size_t>(0); }
   size = std::min(size, obj.size() - offset);
   slice request{offset, size, dst};
   return device_read_ranges_async(
@@ -1525,8 +1568,16 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
   cache_handle* handle,
   io_priority priority)
 {
+  if (auto error = _io_ctx->read_admission_error(obj)) {
+    return exec::make_semi_future<std::size_t>(error);
+  }
   if (requests.empty()) { return exec::make_semi_future<std::size_t>(0); }
-  // One per-device legacy retirement lane, even in a PTDS-built library.
+  // A warm cache must not turn a host-only context into a device reader.
+  // Let the backend validate the whole request before any CUDA call or copy.
+  if (!_io_ctx->supports_device_read()) {
+    return _io_ctx->device_readv_async_io(obj, requests, stream, priority);
+  }
+  // The I/O API defines null as legacy even in a PTDS-built library.
   if (stream.get() == nullptr) { stream = ::cuda::stream_ref{cudaStreamLegacy}; }
 
   bool const cache_while_reading = _io_ctx->supports_host_to_device_read();
@@ -1536,11 +1587,12 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
   std::vector<cached_chunk*> claimed;
   cucascade::cuda::device_copy_batch cached_copies;
   std::vector<prepared_io_slice> prepared;
-  std::size_t logical_bytes = 0;
-  std::size_t reads         = 0;
-  std::size_t hits          = 0;
-  std::size_t loads         = 0;
-  std::size_t misses        = 0;
+  std::size_t logical_bytes      = 0;
+  std::uint64_t cached_hit_bytes = 0;
+  std::size_t reads              = 0;
+  std::size_t hits               = 0;
+  std::size_t loads              = 0;
+  std::size_t misses             = 0;
 
   std::shared_ptr<exec::completion_controller::slot> lifetime;
   std::shared_ptr<cache_generation> generation;
@@ -1582,6 +1634,8 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
       auto const first     = (request_rng.offset / _chunk_size) * _chunk_size;
       auto const last      = ((request_rng.end() - 1) / _chunk_size) * _chunk_size;
       auto const positions = ((last - first) / _chunk_size) + 1;
+      reserve_additional(pinned, chunks.size());
+      reserve_additional(claimed, chunks.size());
 
       for (std::size_t position = 0; position < positions; ++position) {
         auto const off = first + position * _chunk_size;
@@ -1597,6 +1651,7 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
             chunk->state.try_pin_covering(off, _chunk_size, needed.offset, needed.end())) {
           pinned.push_back(chunk);
           cached_copies.add(device_dst, chunk->data + (needed.offset - chunk->offset), needed.size);
+          cached_hit_bytes += needed.size;
           ++hits;
           continue;
         }
@@ -1637,11 +1692,18 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
       result_future = coordinator->get_future();
       if (has_backend) {
         backend_terminal = size_terminal{
-          [coordinator, owner = generation](exec::try_t<std::size_t>&& result) mutable noexcept {
+          [coordinator,
+           owner  = generation,
+           ledger = has_cached ? _io_ctx->attribution_ledger() : nullptr,
+           role = _io_ctx->attribution_role()](exec::try_t<std::size_t>&& result) mutable noexcept {
+            io::detail::defer_destroy_scope const guard;
             owner.reset();
             if (result.has_exception()) {
               coordinator->report_error(std::move(result).exception());
             } else {
+              // Backend failures already count once. Only its success leaves
+              // a possible cache-copy failure to account on the outer fan-in.
+              if (ledger) { coordinator->set_attribution({ledger, role}); }
               coordinator->on_complete();
             }
           }};
@@ -1653,6 +1715,15 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
         retirement->generation  = generation;
         retirement->lifetime    = lifetime;
         retirement->coordinator = coordinator;
+        if (_io_ctx != nullptr) {
+          retirement->attribution      = _io_ctx->attribution_ledger();
+          retirement->attribution_role = _io_ctx->attribution_role();
+        }
+        retirement->device    = device_id.value();
+        retirement->hit_bytes = cached_hit_bytes;
+        if (!has_backend) {
+          coordinator->set_attribution({retirement->attribution, retirement->attribution_role});
+        }
 
         exec::invocable<void()> completion_task{
           [this, retirement]() noexcept { wait_for_retirement(*retirement); }};
@@ -1703,8 +1774,21 @@ void fs_cache::poll_event_retirements() noexcept
     {
       std::lock_guard lock(_event_retirements_mutex);
       for (auto& entry : _event_retirements) {
-        status = entry->copies_done->query_raw_status();
+        auto const override_rc =
+          static_cast<cudaError_t>(_event_query_override.load(std::memory_order_acquire));
+        status = override_rc != cudaSuccess
+                   ? override_rc
+                   : exec::detail::device_lanes::query_on_device(entry->device, [&]() noexcept {
+                       return entry->copies_done->query_raw_status();
+                     });
         if (status == cudaErrorNotReady) continue;
+        if (status != cudaSuccess && !cucascade::terminal_cuda_status(status)) {
+          // Non-terminal cudaEventQuery error does not prove the H2D copy
+          // finished or stopped. Keep BOTH host pins and the caller's device
+          // destination owned until cudaEventQuery observes cudaSuccess or a
+          // terminal CUDA status (matching native uring_reactor::copy_status).
+          continue;
+        }
         ready = std::move(entry);
         entry = std::move(_event_retirements.back());
         _event_retirements.pop_back();
@@ -1712,27 +1796,21 @@ void fs_cache::poll_event_retirements() noexcept
       }
     }
     if (ready == nullptr) return;
-    if (status != cudaSuccess) std::ignore = cudaGetLastError();
     ready->finish(status);
   }
 }
 
 void fs_cache::wait_for_retirement(cached_copy_retirement& retirement) noexcept
 {
-  retirement.published.wait();
-  if (retirement.copies_done == nullptr) {
-    retirement.wait_and_finish(_completion_poll);
-    return;
-  }
-  // Poll rather than block on this request's event: a held stream would keep
-  // this waiter, and with it every request queued behind it, from settling
-  // reads whose copies are done.
-  constexpr auto poll_interval = std::chrono::microseconds{50};
+  io::detail::defer_destroy_scope const guard;
+  // A held lane must not occupy all waiters while a default-stream event is ready
+  // (or vice versa). CUDA delivers registered callbacks even on device errors.
+  auto delay = std::chrono::microseconds{4};
   while (!retirement.finished.load(std::memory_order_acquire)) {
     poll_event_retirements();
-    if (retirement.finished.load(std::memory_order_acquire)) return;
-    std::ignore = _completion_poll.drain_all();
-    std::this_thread::sleep_for(poll_interval);
+    std::ignore = exec::detail::device_lanes::drain(_completion_poll);
+    if (retirement.finished.load(std::memory_order_acquire)) { return; }
+    exec::detail::completion_backoff(delay);
   }
 }
 
@@ -1740,17 +1818,13 @@ void fs_cache::retire_pins_after_stream(::cuda::stream_ref stream,
                                         cucascade::cuda::device_copy_batch const& copies,
                                         std::shared_ptr<cached_copy_retirement> retirement) noexcept
 {
-  if (stream.get() == cudaStreamPerThread) {
-    // The per-thread default stream has the same handle on every thread but is
-    // a different stream on each, so it cannot share a FIFO retirement lane
-    // keyed by handle: one thread's completion would retire another thread's
-    // copies.  Retire this request by its own event, recorded here on the
-    // submitting thread, after its copies.  The event exists before any copy is
-    // enqueued, so nothing can fail between enqueuing and recording but the
-    // record itself.
-    std::unique_ptr<cucascade::cuda::cuda_event> done;
+  // The legacy handle names a different stream in each CUDA context, even
+  // on one device. PTDS also differs by thread. Neither handle identifies a
+  // FIFO across submitters. Record the exact boundary in the submitting context.
+  if (stream.get() == cudaStreamPerThread || stream.get() == cudaStreamLegacy) {
+    auto& done = retirement->copies_done;
     try {
-      done = std::make_unique<cucascade::cuda::cuda_event>(cudaEventDisableTiming);
+      done.emplace(cudaEventDisableTiming);
       std::lock_guard lock(_event_retirements_mutex);
       _event_retirements.reserve(_event_retirements.size() + _event_retirements_reserved + 1);
       ++_event_retirements_reserved;
@@ -1758,60 +1832,43 @@ void fs_cache::retire_pins_after_stream(::cuda::stream_ref stream,
       done.reset();
     }
     cudaError_t status = cudaErrorUnknown;
-    if (done != nullptr) {
-      try {
-        status = copies.enqueue(stream);
-      } catch (...) {
-        status = cudaErrorUnknown;
-      }
-      if (status == cudaSuccess) { status = cudaEventRecord(done->get(), cudaStreamPerThread); }
-      {
-        std::lock_guard lock(_event_retirements_mutex);
-        --_event_retirements_reserved;
-        if (status == cudaSuccess) {
-          retirement->copies_done = std::move(done);
-          _event_retirements.push_back(retirement);  // within the reserved capacity
-        }
-      }
+    try {
+      status = copies.enqueue(stream);
+    } catch (...) {
+      status = cudaErrorUnknown;
+    }
+    if (done) {
+      if (status == cudaSuccess) { status = cudaEventRecord(done->get(), stream.get()); }
+      std::lock_guard lock(_event_retirements_mutex);
+      --_event_retirements_reserved;
       if (status == cudaSuccess) {
-        retirement->signal_published();
+        _event_retirements.push_back(retirement);  // within the reserved capacity
         return;
       }
-    } else {
-      // No event: run the copies and wait for them on this thread.
-      try {
-        status = copies.enqueue(stream);
-      } catch (...) {
-        status = cudaErrorUnknown;
-      }
     }
-    // Copies may be queued without an event to wait on: synchronize before the
-    // pins go.
-    auto const sync = cudaStreamSynchronize(cudaStreamPerThread);
-    std::ignore     = cudaGetLastError();
-    retirement->finish(status == cudaSuccess ? sync : status);
-    retirement->signal_published();
+    // Copies may have queued before enqueue or event recording failed.
+    auto const sync = cached_copy_retirement::drain_stream_until_stopped(stream.get());
+    retirement->finish(cached_copy_retirement::copy_result(status, sync));
     return;
   }
 
   exec::retire_lane* lane = nullptr;
   try {
-    lane = &_completion_poll.lane_for(stream.get());
+    lane = &exec::detail::device_lanes::get(_completion_poll, stream.get(), retirement->device);
   } catch (...) {
     // Registration is bounded. If it cannot accept another stream, preserve
     // correctness with one blocking synchronization rather than losing pins.
   }
 
   if (lane == nullptr) {
-    cudaError_t status = cudaErrorUnknown;
+    cudaError_t enqueue_status = cudaErrorUnknown;
     try {
-      status = copies.enqueue(stream);
-      if (status == cudaSuccess) { status = cudaStreamSynchronize(stream.get()); }
+      enqueue_status = copies.enqueue(stream);
     } catch (...) {
-      status = cudaErrorUnknown;
+      enqueue_status = cudaErrorUnknown;
     }
-    retirement->finish(status);
-    retirement->signal_published();
+    auto const sync_status = cached_copy_retirement::drain_stream_until_stopped(stream.get());
+    retirement->finish(cached_copy_retirement::copy_result(enqueue_status, sync_status));
     return;
   }
 
@@ -1819,18 +1876,22 @@ void fs_cache::retire_pins_after_stream(::cuda::stream_ref stream,
     cudaError_t commit_status = cudaSuccess;
     {
       // The submission lock keeps ticket order identical to stream enqueue order.
-      auto submission            = lane->begin();
-      cudaError_t enqueue_status = cudaErrorUnknown;
-      try {
-        enqueue_status = copies.enqueue(stream);
-      } catch (...) {
-        enqueue_status = cudaErrorUnknown;
-      }
-      submission.on_retire([retirement, enqueue_status](cudaError_t stream_status) noexcept {
-        retirement->finish(enqueue_status == cudaSuccess ? stream_status : enqueue_status);
+      auto submission = lane->begin();
+      // Reserve the callback node before any copy. A failed allocation
+      // therefore needs no CUDA recovery, and cannot strand a partial copy.
+      submission.on_retire([retirement](cudaError_t stream_status) noexcept {
+        retirement->finish(
+          cached_copy_retirement::copy_result(retirement->copy_status, stream_status));
       });
+      try {
+        retirement->copy_status = copies.enqueue(stream);
+      } catch (...) {
+        retirement->copy_status = cudaErrorUnknown;
+      }
       commit_status = submission.commit();
-      retirement->signal_published();
+      if (commit_status != cudaSuccess) {
+        exec::detail::device_lanes::publish_failure(*lane, commit_status);
+      }
     }
     // Logged once the submission lock is released: a host sink may take its own lock, which
     // another thread may hold while submitting on this lane.
@@ -1839,16 +1900,7 @@ void fs_cache::retire_pins_after_stream(::cuda::stream_ref stream,
                           cudaGetErrorString(commit_status));
     }
   } catch (...) {
-    // A failure while staging the retirement may follow partially-enqueued
-    // copies. Synchronize before releasing their source pins.
-    cudaError_t status = cudaErrorUnknown;
-    try {
-      status = cudaStreamSynchronize(stream.get());
-    } catch (...) {
-      status = cudaErrorUnknown;
-    }
-    retirement->finish(status);
-    retirement->signal_published();
+    retirement->finish_exception(std::current_exception());
   }
 }
 
@@ -1930,7 +1982,7 @@ void fs_cache::evict(std::size_t bytes_to_free)
 {
   // Nothing to free, nothing holding memory, or a cache on its way down -- in
   // the last case the evictor is already reclaiming everything it can, and a
-  // demand queued behind the stop sentinel would never be looked at.
+  // demand queued during shutdown would never be looked at.
   if (bytes_to_free == 0 || !_armed || _shutting_down.load(std::memory_order_relaxed)) { return; }
   _eviction_queue.enqueue(cache_request{eviction_request{bytes_to_free, nullptr}});
 }
@@ -2023,6 +2075,7 @@ bool fs_cache::prefetch(cache_handle& handle,
   };
 
   if (!req || req.has_fallen_behind() || !req.chunks) { return settle({}); }
+  if (req.obj && _io_ctx->read_admission_error(*req.obj)) { return settle({}); }
   if (!_io_ctx->supports_vector_host_read()) { return settle({}); }
   if (!req.producer->mark_loading()) { return settle({}); }
 
@@ -2099,6 +2152,7 @@ bool fs_cache::prefetch(cache_handle& handle,
     terminal = size_terminal{
       [req, done_owner, covered, chunk_size = _chunk_size, owner = handle._generation](
         exec::try_t<size_t>&& res) mutable noexcept {
+        io::detail::defer_destroy_scope const guard;
         auto const ok = res.has_value();
         bool const resident =
           ok && covered && extents_resident(*req.chunks, *req.required_fills, chunk_size);
@@ -2113,6 +2167,7 @@ bool fs_cache::prefetch(cache_handle& handle,
     for (auto& slice : prepared) {
       slice.on_complete = completion;
       slice.priority    = io_priority::low;
+      slice.is_prefetch = true;
     }
   } catch (...) {
     return fail_setup();
@@ -2125,12 +2180,6 @@ bool fs_cache::prefetch(cache_handle& handle,
 
 void fs_cache::evict_loop(const std::stop_token& st)
 {
-  std::stop_callback cb(st, [this]() {
-    CUCASCADE_LOG_TRACE("fs_cache: evict_loop received stop request, unblocking queue");
-    // unblock the worker if it's waiting on an empty queueue
-    _eviction_queue.enqueue(cache_request{});
-  });
-
   // One queued prefetch request plus whether its per-chunk subscriber
   // references have been handed back yet.
   struct tracked_request {
@@ -2146,7 +2195,9 @@ void fs_cache::evict_loop(const std::stop_token& st)
   std::array<std::vector<cached_chunk*>, cached_chunk::eviction_priority_levels> by_priority;
   while (!_shutting_down && !st.stop_requested()) {
     cache_request entry;
-    _eviction_queue.wait_dequeue(entry);
+    // A stop sentinel from a new producer (e.g. the reaper) can allocate
+    // and fail, leaving join() blocked on an empty queue during teardown.
+    if (!_eviction_queue.wait_dequeue_timed(entry, std::chrono::milliseconds{10})) { continue; }
 
     // Bytes explicitly demanded this round, summed across every eviction
     // request absorbed below.  Summed rather than maxed: two callers each short
@@ -2166,9 +2217,6 @@ void fs_cache::evict_loop(const std::stop_token& st)
         [&](auto&& r) {
           using T = std::decay_t<decltype(r)>;
           if constexpr (std::is_same_v<T, prefetch_request>) {
-            // A falsy request is the wakeup sentinel and names no chunks, so
-            // there is nothing to track -- it has already done its job by
-            // getting the loop past wait_dequeue.
             if (r) { eviction_batch.push_back({std::move(r), false}); }
           } else {
             // An explicit demand has to survive into the eviction decision

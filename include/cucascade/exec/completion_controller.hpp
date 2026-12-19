@@ -159,6 +159,9 @@ class completion_controller {
   /// True once completion has been signalled.
   [[nodiscard]] bool completed() const noexcept { return _token.stop_requested(); }
 
+  /// Underlying stop token for zero-allocation stack-resident @c std::stop_callback waiters.
+  [[nodiscard]] std::stop_token stop_token() const noexcept { return _token; }
+
  private:
   std::shared_ptr<ctrl_impl> _impl;
   std::stop_token _token;

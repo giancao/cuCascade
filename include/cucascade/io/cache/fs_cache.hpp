@@ -48,6 +48,10 @@
 #include <variant>
 #include <vector>
 
+namespace cucascade::io::uring {
+class kvikio_local_ioctx;
+}
+
 namespace cucascade::io {
 class ioctx;
 class datasource;
@@ -316,6 +320,7 @@ class fs_cache {
   // entry point for the fadvise(scan_stage) protocol.  Friending them
   // keeps insert() out of the public API while still letting
   // fadvise dispatch through it.
+  friend class cucascade::io::uring::kvikio_local_ioctx;
   friend class cucascade::io::datasource;
   friend class cucascade::io::advising_reader;
   friend class cache_handle;
@@ -791,8 +796,8 @@ class fs_cache {
 
   [[nodiscard]] exec::completion_controller::slot acquire_inflight_io() noexcept;
 
-  /// Block until every issued prefetch IO has run its completion.  Closes
-  /// @ref _inflight_io, so it is a teardown step and not repeatable.
+  /// Close admission permanently and wait for outstanding cache IO, including
+  /// pure device hits. Repeated calls wait on the same completion token.
   void drain_inflight_io() noexcept;
 
   std::jthread _evictor_thread;
@@ -812,17 +817,18 @@ class fs_cache {
     _generations_by_path;
   std::shared_ptr<std::shared_mutex> _retire_mtx;
 
-  /// One stream-ordered ticket frontier replaces a CUDA event per cached-copy
-  /// batch. The bounded waiter pool drives that frontier so an all-hit read
-  /// future can settle even when no later cache operation arrives to drain it.
+  /// The bounded waiter pool advances one ticket frontier per named stream
+  /// so an all-hit read can settle even when no later cache operation arrives.
   /// Declared before the waiters so their threads stop before its destructor.
   exec::cuda_event_completion_poll _completion_poll;
-  /// Cache-hit retirements tracked by their own event (per-thread default
-  /// stream; see retire_pins_after_stream), polled by every waiter.  Room for an
+  /// Cache-hit retirements tracked by their own event (legacy and per-thread
+  /// default streams; see retire_pins_after_stream), polled by every waiter.  Room for an
   /// entry is reserved before its copies are enqueued, so adding it never throws.
   std::mutex _event_retirements_mutex;
   std::vector<std::shared_ptr<cached_copy_retirement>> _event_retirements;
   std::size_t _event_retirements_reserved{0};
+  /// Test-only override for default-stream cudaEventQuery status (0 == cudaSuccess / disabled).
+  std::atomic<int> _event_query_override{0};
   exec::static_thread_pool _completion_waiters{2, "cache_complete"};
 };
 

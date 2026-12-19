@@ -22,11 +22,13 @@
 #include <cucascade/exec/semi_future.hpp>
 #include <cucascade/io/cache/config.hpp>
 #include <cucascade/io/cache/metadata_store.hpp>
+#include <cucascade/io/io_attribution.hpp>
 #include <cucascade/io/types.hpp>
 #include <cucascade/io/uri_parser.hpp>
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <span>
@@ -36,6 +38,26 @@
 #include <vector>
 
 namespace cucascade::io {
+
+namespace detail {
+/// Thread-local depth counter shared across @c cucascade_io translation units so
+/// dropping the final @c std::shared_ptr to an @c ioctx inside a reactor worker,
+/// synchronous submission frame, or @c fs_cache completion waiter defers teardown
+/// off-stack instead of self-joining or deadlocking on @c drain_inflight_io().
+[[nodiscard]] std::size_t& defer_destroy_scope_depth() noexcept;
+
+struct defer_destroy_scope {
+  defer_destroy_scope() noexcept { ++defer_destroy_scope_depth(); }
+  ~defer_destroy_scope() noexcept { --defer_destroy_scope_depth(); }
+  defer_destroy_scope(defer_destroy_scope const&)            = delete;
+  defer_destroy_scope& operator=(defer_destroy_scope const&) = delete;
+};
+
+[[nodiscard]] inline bool in_defer_destroy_scope() noexcept
+{
+  return defer_destroy_scope_depth() > 0;
+}
+}  // namespace detail
 
 enum class io_context_type { uring, restful, s3rdma, cufile };
 
@@ -318,6 +340,30 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
     return *_metadata_store;
   }
 
+  /// Logical role for non-overlapping byte attribution (@c scan_native,
+  /// @c scan_kvikio, @c disk_spill, or @c none).
+  void set_attribution_role(io_attribution_role role) noexcept { _attribution_role = role; }
+
+  [[nodiscard]] io_attribution_role attribution_role() const noexcept { return _attribution_role; }
+
+  [[nodiscard]] std::shared_ptr<io_attribution_ledger> const& attribution_ledger() const noexcept
+  {
+    return _attribution;
+  }
+
+  [[nodiscard]] io_attribution_snapshot attribution_snapshot() const noexcept
+  {
+    return _attribution->snapshot();
+  }
+
+  void record_cache_hit(std::uint64_t bytes) noexcept
+  {
+    _attribution->record_cache_hit(bytes);
+    if (_attribution_role != io_attribution_role::none) {
+      global_attribution_ledger(_attribution_role).record_cache_hit(bytes);
+    }
+  }
+
   // -- Physical range alignment ------------------------------------------------
 
   /// Align each input range's ends outward to the backend's I/O alignment and
@@ -343,6 +389,10 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   // @p priority picks the reactor queue tier (see @ref io_priority).  Left at
   // @c automatic, every read goes high (demand); only an explicit @c low
   // goes low.  A backend without tiered queues ignores it.
+
+  /// Synchronous cache-bypassing host read with full logical byte attribution
+  /// (used by spill paths that must never populate or consult @c fs_cache).
+  size_t host_read_uncached(const io_object& obj, size_t offset, size_t size, uint8_t* dst);
 
   size_t host_read(const io_object& obj,
                    size_t offset,
@@ -565,6 +615,9 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
     return supports_vector_host_read() || supports_host_to_device_read();
   }
 
+  /// Total pinned host staging bytes owned/borrowed by this context (0 if unreported).
+  [[nodiscard]] virtual std::size_t host_staging_bytes() const noexcept { return 0; }
+
  protected:
   /// Backend hook: open native handles / resolve metadata for @p path and
   /// return a populated io_object.  Invoked by @c open_datasource; not part of
@@ -603,7 +656,15 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   /// @c ~templated_ioctx).
   std::shared_ptr<cache::metadata_store> _metadata_store{std::make_shared<cache::metadata_store>()};
 
+  /// Per-context attribution ledger; survives @c shutdown_cache / @c reset_caches.
+  std::shared_ptr<io_attribution_ledger> _attribution{std::make_shared<io_attribution_ledger>()};
+  io_attribution_role _attribution_role{io_attribution_role::none};
+
  private:
+  friend class cache::fs_cache;
+  // Check backend admission on paths that can finish without calling the backend.
+  [[nodiscard]] std::exception_ptr read_admission_error(io_object const& obj) const noexcept;
+
   /// Shared body of the asynchronous write forms: validate, build the write
   /// slices, invalidate the object's path, dispatch to @ref mixed_writev_async_io
   /// and invalidate again once the write settled.

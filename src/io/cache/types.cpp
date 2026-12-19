@@ -68,10 +68,18 @@ buffer_pool::buffer_pool(cucascade::memory::memory_reservation_manager& reservat
       std::size_t(static_cast<double>(mmr->get_max_memory()) * max_prefetching_budget_fraction),
       std::size_t(_chunk_bytes));
   });
-  _arena_chunks = std::make_unique<std::atomic<std::size_t>[]>(_host_arenas.size());
+  _arena_chunks    = std::make_unique<std::atomic<std::size_t>[]>(_host_arenas.size());
+  _lifetime_domain = &reservation_manager.get_lifetime_domain();
+  _lifetime_domain->acquire_borrow();
 }
 
-buffer_pool::~buffer_pool() = default;
+buffer_pool::~buffer_pool()
+{
+  // Release every arena's reservation while memory_reservation_manager is still pinned alive
+  // by this borrow, then notify the lifetime_domain that all HOST MR references are gone.
+  _host_arenas.clear();
+  if (_lifetime_domain != nullptr) { _lifetime_domain->release_borrow(); }
+}
 
 std::vector<std::byte*> buffer_pool::allocate_bulk_from(size_t n, int numa_node)
 {
