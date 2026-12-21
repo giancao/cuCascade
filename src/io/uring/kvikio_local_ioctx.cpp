@@ -25,6 +25,7 @@
 #include <cucascade/io/cache/types.hpp>
 #include <cucascade/io/io_errors.hpp>
 #include <cucascade/io/io_request.hpp>
+#include <cucascade/io/templated_ioctx.hpp>
 #include <cucascade/io/uring/kvikio_local_ioctx.hpp>
 #include <cucascade/io/uring/uring_reactor.hpp>
 #include <cucascade/log/logging.hpp>
@@ -1052,6 +1053,11 @@ exec::semi_future<std::size_t> kvikio_local_ioctx::mixed_readv_async_io(
     }
 
     if (job->slices.empty()) { return exec::make_semi_future<std::size_t>(0); }
+
+    // Pin nullptr -> cudaStreamLegacy and replace cudaStreamPerThread with a borrowed stand-in
+    // stream (kept alive via `slice.d_buffer.stream_owner` inside `job->slices`), matching
+    // `uring_ioctx` / `rest_ioctx` provider parity while keeping KvikIO PTDS-free.
+    io::detail::resolve_default_streams(job->slices);
 
     // 2. Count total targets upfront so target array (containing std::atomic<bool>) is
     //    allocated once with stable addresses.

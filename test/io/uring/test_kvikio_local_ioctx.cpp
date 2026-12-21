@@ -651,7 +651,8 @@ TEST_CASE("kvikio_local_ioctx GPU device reads, dual-target subrange, streams, a
   REQUIRE(cudaMalloc(&d_buf1, 131072) == cudaSuccess);
   REQUIRE(cudaMalloc(&d_buf2, 131072) == cudaSuccess);
 
-  // Pure device reads on null stream, cudaStreamPerThread, and named non-blocking stream.
+  // Pure device reads on null stream, cudaStreamLegacy, and cudaStreamPerThread (resolved by
+  // `detail::resolve_default_streams` inside `kvikio_local_ioctx` for backend parity).
   {
     CHECK(std::move(ctx->device_read_async_io(*obj,
                                               4096,
@@ -667,10 +668,19 @@ TEST_CASE("kvikio_local_ioctx GPU device reads, dual-target subrange, streams, a
                                               8192,
                                               65536,
                                               static_cast<std::uint8_t*>(d_buf1),
-                                              ::cuda::stream_ref{cudaStreamPerThread}))
+                                              ::cuda::stream_ref{cudaStreamLegacy}))
             .get() == 65536);
     REQUIRE(cudaMemcpy(verify.data(), d_buf1, 65536, cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(holds_bytes(verify.data(), 8192, 65536));
+
+    CHECK(std::move(ctx->device_read_async_io(*obj,
+                                              12288,
+                                              65536,
+                                              static_cast<std::uint8_t*>(d_buf1),
+                                              ::cuda::stream_ref{cudaStreamPerThread}))
+            .get() == 65536);
+    REQUIRE(cudaMemcpy(verify.data(), d_buf1, 65536, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(holds_bytes(verify.data(), 12288, 65536));
   }
 
   // R05: heterogeneous mixed_readv_async_io spanning two different streams + host slice.
@@ -701,12 +711,16 @@ TEST_CASE("kvikio_local_ioctx GPU device reads, dual-target subrange, streams, a
 
   // R04: contiguous dual-target (HOST + DEVICE) slice verifies both targets & single on_complete.
   {
-    std::vector<std::uint8_t> host_dst(65536, 0);
+    void* raw_pinned = nullptr;
+    REQUIRE(cudaHostAlloc(&raw_pinned, 65536, cudaHostAllocPortable) == cudaSuccess);
+    std::unique_ptr<std::uint8_t, decltype(&cudaFreeHost)> host_dst(
+      static_cast<std::uint8_t*>(raw_pinned), &cudaFreeHost);
+    std::memset(host_dst.get(), 0, 65536);
     std::atomic<int> cb_calls{0};
     bool cb_ok = false;
     prepared_io_slice dual{
       range{32768, 65536},
-      host_buffer{host_dst.data()},
+      host_buffer{host_dst.get()},
       device_buffer{static_cast<std::uint8_t*>(d_buf1), ::cuda::stream_ref{stream1}, 0}};
     dual.on_complete = std::make_shared<prepared_io_completion>(
       [&cb_calls, &cb_ok](std::span<cucascade::io::cache::cached_chunk* const>, bool ok) noexcept {
@@ -718,7 +732,7 @@ TEST_CASE("kvikio_local_ioctx GPU device reads, dual-target subrange, streams, a
     CHECK(std::move(ctx->mixed_readv_async_io(*obj, std::move(slices))).get() == 65536);
     CHECK(cb_calls.load() == 1);
     CHECK(cb_ok);
-    CHECK(holds_bytes(host_dst.data(), 32768, 65536));
+    CHECK(holds_bytes(host_dst.get(), 32768, 65536));
     std::vector<std::uint8_t> v(65536);
     REQUIRE(cudaMemcpy(v.data(), d_buf1, 65536, cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(holds_bytes(v.data(), 32768, 65536));
@@ -753,9 +767,13 @@ TEST_CASE("kvikio_local_ioctx GPU device reads, dual-target subrange, streams, a
 
     REQUIRE(cudaStreamBeginCapture(stream1, cudaStreamCaptureModeRelaxed) == cudaSuccess);
     std::size_t const chunk_sz = mr->get_block_size();
-    std::vector<std::uint8_t> h0(chunk_sz, 0);
+    void* raw_h0               = nullptr;
+    REQUIRE(cudaHostAlloc(&raw_h0, chunk_sz, cudaHostAllocPortable) == cudaSuccess);
+    std::unique_ptr<std::uint8_t, decltype(&cudaFreeHost)> h0{static_cast<std::uint8_t*>(raw_h0),
+                                                              &cudaFreeHost};
+    std::memset(h0.get(), 0, chunk_sz);
     cucascade::io::cache::cached_chunk c0{0};
-    c0.data = h0.data();
+    c0.data = h0.get();
     REQUIRE(c0.state.merge_fill(cucascade::io::cache::chunk_fill::whole()));
     std::atomic<int> ready_true{0};
     std::atomic<int> ready_false{0};
@@ -787,16 +805,20 @@ TEST_CASE("kvikio_local_ioctx GPU device reads, dual-target subrange, streams, a
     // publishes the valid HOST chunk READY while failing the overall request with CudaError.
     CHECK(ready_true.load() == 1);
     CHECK(ready_false.load() == 0);
-    CHECK(holds_bytes(h0.data(), 0, chunk_sz));
+    CHECK(holds_bytes(h0.get(), 0, chunk_sz));
 
     // A-P0-2: when HOST I/O itself fails on a fragmented dual-target slice (post-open truncation),
     // KvikIO does not emit MemoryKind::HOST and finalize() must complete the chunk with ok=false.
     scratch_file const trunc_file{chunk_sz};
     auto trunc_obj = ctx->open_io_object(trunc_file.path);
     REQUIRE(::truncate(trunc_file.path.c_str(), 0) == 0);
-    std::vector<std::uint8_t> th0(chunk_sz, 0xCC);
+    void* raw_th0 = nullptr;
+    REQUIRE(cudaHostAlloc(&raw_th0, chunk_sz, cudaHostAllocPortable) == cudaSuccess);
+    std::unique_ptr<std::uint8_t, decltype(&cudaFreeHost)> th0{static_cast<std::uint8_t*>(raw_th0),
+                                                               &cudaFreeHost};
+    std::memset(th0.get(), 0xCC, chunk_sz);
     cucascade::io::cache::cached_chunk tc0{0};
-    tc0.data = th0.data();
+    tc0.data = th0.get();
     REQUIRE(tc0.state.merge_fill(cucascade::io::cache::chunk_fill::whole()));
     std::atomic<int> trunc_true{0};
     std::atomic<int> trunc_false{0};
