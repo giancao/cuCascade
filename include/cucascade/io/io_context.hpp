@@ -574,6 +574,13 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   /// The sole asynchronous backend hook. All scalar/vector host/device APIs
   /// construct prepared slices and forward here; reactors perform physical
   /// chunking only after queue and slot pressure are known.
+  ///
+  /// Precondition for dual-target (`HOST + DEVICE`) slices: the host target
+  /// buffer (contiguous or scatter chunks overlapping the device copy range)
+  /// must be CUDA page-locked (pinned; `PORTABLE` when accessed across GPUs,
+  /// e.g. from `fs_cache` / `fixed_size_host_memory_resource` with
+  /// `make_portable = true`). Passing pageable host memory on a dual-target
+  /// slice is rejected on the KvikIO backend with @c std::invalid_argument.
   virtual exec::semi_future<size_t> mixed_readv_async_io(
     const io_object& obj, std::vector<prepared_io_slice>&& slices) noexcept = 0;
 

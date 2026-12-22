@@ -738,6 +738,24 @@ TEST_CASE("kvikio_local_ioctx GPU device reads, dual-target subrange, streams, a
     CHECK(holds_bytes(v.data(), 32768, 65536));
   }
 
+  // Dual-target (`HOST + DEVICE`) slice with pageable host memory is rejected with
+  // `std::invalid_argument` and leaves the destination device buffer untouched.
+  {
+    REQUIRE(cudaMemset(d_buf1, 0xCC, 65536) == cudaSuccess);
+    std::vector<std::uint8_t> pageable_host(65536, 0);
+    prepared_io_slice dual_pageable{
+      range{32768, 65536},
+      host_buffer{pageable_host.data()},
+      device_buffer{static_cast<std::uint8_t*>(d_buf1), ::cuda::stream_ref{stream1}, 0}};
+    std::vector<prepared_io_slice> slices;
+    slices.push_back(std::move(dual_pageable));
+    CHECK_THROWS_AS(std::move(ctx->mixed_readv_async_io(*obj, std::move(slices))).get(),
+                    std::invalid_argument);
+    std::vector<std::uint8_t> v(65536);
+    REQUIRE(cudaMemcpy(v.data(), d_buf1, 65536, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(std::all_of(v.begin(), v.end(), [](std::uint8_t b) { return b == 0xCC; }));
+  }
+
   // R07 / R05 / A-P0-2: capturing CUDA stream translates KvikIO CudaError to
   // cucascade::cuda_status_error (retaining a valid HOST chunk on H2D failure per R05),
   // while a HOST I/O failure (post-open truncation) completes the chunk with ok=false.

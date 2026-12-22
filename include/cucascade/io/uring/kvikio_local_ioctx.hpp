@@ -44,6 +44,14 @@ namespace cucascade::io::uring {
  * through KvikIO directly without allocating native @c uring_reactor instances.
  * Writes and flushes are explicitly unsupported (@ref supports_write is false).
  *
+ * Preconditions:
+ *  - Device reads target the GPU's primary CUDA context (`CUstream` must belong
+ *    to that primary context; default streams are resolved to pooled named streams).
+ *  - Dual-target (`HOST + DEVICE`) slices require CUDA page-locked host buffers
+ *    (`PORTABLE` for cross-GPU access). Pageable host buffers on dual-target
+ *    slices fail the device transfer with @c std::invalid_argument while keeping
+ *    any already-read host bytes valid.
+ *
  * Lifecycle:
  *  - Construct via @ref create so the custom deleter is always installed:
  *    dropping the last @c std::shared_ptr inside a KvikIO worker or synchronous
