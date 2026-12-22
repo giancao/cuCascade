@@ -16,6 +16,7 @@
  */
 
 #include <cucascade/memory/common.hpp>
+#include <cucascade/memory/fixed_size_host_memory_resource.hpp>
 #include <cucascade/memory/memory_reservation.hpp>
 #include <cucascade/memory/memory_reservation_manager.hpp>
 #include <cucascade/memory/memory_space.hpp>
@@ -138,6 +139,15 @@ memory_reservation_manager::memory_reservation_manager(std::vector<memory_space_
 
   // Build lookup tables
   build_lookup_tables();
+
+  // Bind each manager-owned HOST resource to this manager's lifetime domain so
+  // external borrowers (e.g. GPU kvikio_local_ioctx staging pools) automatically
+  // associate with the owning domain even if the caller omits it explicitly.
+  for (auto* space : get_mutable_memory_spaces_for_tier(Tier::HOST)) {
+    if (auto* host_mr = space->get_memory_resource_of<Tier::HOST>()) {
+      host_mr->set_lifetime_domain(&_lifetime_domain);
+    }
+  }
 }
 
 memory_reservation_manager::~memory_reservation_manager()
@@ -150,6 +160,10 @@ memory_reservation_manager::~memory_reservation_manager()
   for (auto& space : _memory_spaces) {
     if (space->get_tier() == Tier::DISK) { space.reset(); }
   }
+  // Wait for deferred ioctx teardowns and active HOST staging borrows to return
+  // their blocks before any HOST memory_space / fixed_size_host_memory_resource
+  // is destroyed.
+  _lifetime_domain.drain_and_stop();
 }
 
 std::unique_ptr<reservation> memory_reservation_manager::request_reservation(

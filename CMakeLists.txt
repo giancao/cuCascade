@@ -24,6 +24,8 @@ project(
   LANGUAGES CXX CUDA
   DESCRIPTION "GPU memory management and data representation library")
 
+include(GNUInstallDirs)
+
 # Options
 option(CUCASCADE_BUILD_TESTS "Build the test suite" ON)
 option(CUCASCADE_BUILD_BENCHMARKS "Build the benchmark suite" ON)
@@ -38,6 +40,11 @@ option(
 option(
   CUCASCADE_BUILD_IO
   "Build the cucascade-io library (datasource, uring/rest reactors, prefetching cache)"
+  ON)
+
+option(
+  CUCASCADE_ENABLE_KVIKIO_LOCAL_READS
+  "Enable KvikIO-backed local read-only io_uring context (kvikio submodule, a private static build)"
   ON)
 
 option(
@@ -215,6 +222,10 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY)
     # OpenSSL: TLS for the REST transport (handshakes, the user-space record
     # layer's AES-GCM and key schedule) and SigV4's HMAC / SHA-256.
     find_package(OpenSSL REQUIRED)
+
+    if(CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
+      include(cmake/kvikio_private.cmake)
+    endif()
 
     # cuFile / GPUDirect Storage — the cufile reactor dlopen()s libcufile at run
     # time and needs only cufile.h to build (it ships with the CUDA toolkit;
@@ -491,6 +502,15 @@ if(CUCASCADE_BUILD_IO)
   set_target_properties(
     cucascade_io_objects PROPERTIES CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE
                                                        ON)
+
+  if(CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
+    target_compile_definitions(cucascade_io_objects
+                               PRIVATE CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
+    target_link_libraries(cucascade_io_objects
+                          PRIVATE rapids_logger::rapids_logger)
+    # KvikIO's headers are installed by its build.
+    add_dependencies(cucascade_io_objects cucascade_kvikio_build)
+  endif()
 endif()
 
 target_include_directories(cucascade_topology_discovery_objects
@@ -591,6 +611,25 @@ if(CUCASCADE_BUILD_STATIC_LIBS)
       target_link_libraries(
         cucascade_io_static PUBLIC ${CUCASCADE_IO_LINK_LIBS} cucascade_static
                                    cucascade_io_thirdparty)
+      if(CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
+        # The private KvikIO archive goes into the final link of the consumer,
+        # keeping its symbols out of a shared library it builds. When installed,
+        # the archive ships alongside libcucascade_io.a as libcucascade_kvikio.a
+        # so installed static consumers link cleanly.
+        target_link_libraries(
+          cucascade_io_static
+          PUBLIC
+            $<BUILD_INTERFACE:cucascade_kvikio>
+            $<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${CMAKE_INSTALL_LIBDIR}/libcucascade_kvikio.a>
+            $<INSTALL_INTERFACE:PkgConfig::LIBURING>
+            $<INSTALL_INTERFACE:rapids_logger::rapids_logger>
+            $<INSTALL_INTERFACE:Threads::Threads>
+            $<INSTALL_INTERFACE:${CMAKE_DL_LIBS}>)
+        target_link_options(
+          cucascade_io_static INTERFACE
+          $<BUILD_INTERFACE:LINKER:--exclude-libs,libkvikio.a>
+          $<INSTALL_INTERFACE:LINKER:--exclude-libs,libcucascade_kvikio.a>)
+      endif()
       target_compile_features(cucascade_io_static PUBLIC cxx_std_20)
 
       set_target_properties(
@@ -672,6 +711,12 @@ if(CUCASCADE_BUILD_SHARED_LIBS)
       target_link_libraries(
         cucascade_io_shared PUBLIC ${CUCASCADE_IO_LINK_LIBS} cucascade_shared
                                    cucascade_io_thirdparty)
+      if(CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
+        target_link_libraries(cucascade_io_shared
+                              PRIVATE $<BUILD_INTERFACE:cucascade_kvikio>)
+        target_link_options(cucascade_io_shared PRIVATE
+                            "LINKER:--exclude-libs,libkvikio.a")
+      endif()
       target_compile_features(cucascade_io_shared PUBLIC cxx_std_20)
 
       set_target_properties(cucascade_io_shared PROPERTIES OUTPUT_NAME
@@ -743,7 +788,6 @@ endif()
 # =============================================================================
 # Installation
 # =============================================================================
-include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
 # Install headers
@@ -825,6 +869,16 @@ install(
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
   INCLUDES
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+if(CUCASCADE_BUILD_STATIC_LIBS
+   AND CUCASCADE_BUILD_IO
+   AND NOT CUCASCADE_TOPOLOGY_ONLY
+   AND CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
+  install(
+    FILES "${CUCASCADE_KVIKIO_ARCHIVE}"
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    RENAME libcucascade_kvikio.a)
+endif()
 
 # Install export targets
 install(

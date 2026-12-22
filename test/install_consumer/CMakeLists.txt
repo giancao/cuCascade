@@ -52,20 +52,23 @@ else()
       "Unknown CUCASCADE_CONSUMER_VARIANT '${CUCASCADE_CONSUMER_VARIANT}'")
 endif()
 
-# The cuCascade package config does not look up kvikio, which the io targets
-# link in installs built with CUCASCADE_BUILD_CUDF=ON. Resolve it here when no
-# other dependency has defined it; QUIET keeps this a no-op where kvikio is not
-# needed or not installed.
-if(NOT CUCASCADE_CONSUMER_VARIANT STREQUAL "core"
-   AND cuCascade_cudf_FOUND
-   AND NOT TARGET kvikio::kvikio)
-  find_package(kvikio CONFIG QUIET)
-endif()
-
 add_executable(cucascade_install_consumer ${CUCASCADE_CONSUMER_VARIANT}.cpp)
 target_link_libraries(cucascade_install_consumer PRIVATE ${_consumer_target})
 if(NOT CUCASCADE_CONSUMER_VARIANT STREQUAL "core")
   target_include_directories(
     cucascade_install_consumer
+    PRIVATE "${CUCASCADE_CONSUMER_MOODYCAMEL_INCLUDE_DIR}")
+endif()
+
+# The default alias prefers shared libraries. Also check that the static io
+# archive pulls in all of its private dependencies from the installed package.
+if(CUCASCADE_CONSUMER_VARIANT STREQUAL "io"
+   AND TARGET cuCascade::cucascade_io_shared
+   AND TARGET cuCascade::cucascade_io_static)
+  add_executable(cucascade_install_consumer_static io.cpp)
+  target_link_libraries(cucascade_install_consumer_static
+                        PRIVATE cuCascade::cucascade_io_static)
+  target_include_directories(
+    cucascade_install_consumer_static
     PRIVATE "${CUCASCADE_CONSUMER_MOODYCAMEL_INCLUDE_DIR}")
 endif()

@@ -49,6 +49,25 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/tls/sources.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/rest/http/sources.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/rest/net/sources.cmake)
 
+# Local read-only io_uring context through KvikIO: the one source that includes
+# KvikIO's headers, with the private copy's namespace (see
+# cmake/kvikio_private.cmake).
+if(CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
+  target_sources(
+    cucascade_io_objects
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/uring/kvikio_local_ioctx.cpp)
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/uring/kvikio_local_ioctx.cpp TARGET_DIRECTORY
+    cucascade_io_objects
+    PROPERTIES COMPILE_DEFINITIONS "${CUCASCADE_KVIKIO_DEFINITION}"
+               OBJECT_DEPENDS "${CUCASCADE_KVIKIO_HEADER_SENTINEL}")
+  # BEFORE: KvikIO's (and its stdexec's) headers, ahead of the environment's
+  # include/kvikio, which libcudf's KvikIO installed. No other source of this
+  # target includes from it.
+  target_include_directories(cucascade_io_objects SYSTEM BEFORE
+                             PRIVATE "${CUCASCADE_KVIKIO_INCLUDE_DIR}")
+endif()
+
 # Sources include src-private headers (io/detail/..., the transport modules'
 # headers) from src/.
 target_include_directories(cucascade_io_objects

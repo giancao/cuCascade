@@ -161,6 +161,7 @@ class buffer_pool {
   std::unique_ptr<std::atomic<std::size_t>[]> _arena_chunks;
   std::vector<std::size_t> _arena_reserved;
   std::atomic<size_t> _n_allocated_chunks{0};
+  cucascade::memory::lifetime_domain* _lifetime_domain{nullptr};
 };
 
 // ---------------------------------------------------------------------------

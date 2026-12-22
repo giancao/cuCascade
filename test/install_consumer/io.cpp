@@ -16,6 +16,7 @@
  */
 
 #include <cucascade/io/config.hpp>
+#include <cucascade/io/datasource_factory.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/uring/uring_reactor.hpp>
 
@@ -26,5 +27,6 @@ int main()
   // Storing the address through a volatile forces the linker to resolve the symbol against the
   // installed library.
   bool (*volatile supports)(std::string_view) = &cucascade::io::uring::uring_reactor::supports;
-  return supports == nullptr ? 1 : 0;
+  auto* volatile factory                      = &cucascade::io::make_uring_ioctx_factory;
+  return supports == nullptr || factory == nullptr ? 1 : 0;
 }

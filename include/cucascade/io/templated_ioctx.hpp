@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cucascade/exec/semi_future.hpp>
+#include <cucascade/io/cache/types.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/io_request.hpp>
 #include <cucascade/io/types.hpp>
@@ -731,7 +732,49 @@ class templated_ioctx : public ioctx {
       routes.push_back(select_reactors(typed, members, operation, class_device));
     }
     auto coordinator = std::make_shared<grouped_coordinator>(total_bytes, slices.size());
-    auto future      = coordinator->get_future();
+    {
+      io_attribution_commit commit;
+      commit.ledger   = this->attribution_ledger();
+      commit.role     = this->attribution_role();
+      commit.is_write = (operation == io_op_type::write_vector_async);
+      if (commit.is_write) {
+        commit.write_bytes = total_bytes;
+      } else {
+        for (auto const& slice : slices) {
+          if (slice.is_prefetch) {
+            commit.prefetch_bytes += slice.size();
+          } else if (slice.has_host_request() && slice.has_device_request()) {
+            commit.dual_target_bytes += slice.size();
+            if (slice.is_fragmented()) {
+              auto const frags = slice.h_buffer.fragments();
+              if (frags.size() > 1) { ++commit.dual_merged_slices; }
+              auto const chunk_bytes = this->staging_block_size();
+              if (chunk_bytes != 0 && !frags.empty()) {
+                std::size_t const file_sz = typed.size();
+                for (auto* chunk : frags) {
+                  if (chunk == nullptr) { continue; }
+                  auto const [raw_lo, raw_hi] =
+                    cache::fill_span(chunk->state.load().fill(), chunk->offset, chunk_bytes);
+                  std::size_t const hi = std::min(raw_hi, file_sz);
+                  if (raw_lo < file_sz && hi > raw_lo && raw_lo < slice.rng.end() &&
+                      hi > slice.rng.offset &&
+                      (raw_lo < slice.rng.offset || hi > slice.rng.end())) {
+                    ++commit.dual_strict_subrange_slices;
+                    break;
+                  }
+                }
+              }
+            }
+          } else if (slice.has_device_request()) {
+            commit.demand_device_bytes += slice.size();
+          } else {
+            commit.demand_host_bytes += slice.size();
+          }
+        }
+      }
+      coordinator->set_attribution(std::move(commit));
+    }
+    auto future = coordinator->get_future();
 
     if (std::any_of(routes.begin(), routes.end(), [](auto const& r) { return r.empty(); })) {
       auto error = std::make_exception_ptr(

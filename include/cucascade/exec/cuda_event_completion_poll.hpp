@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <cucascade/error.hpp>
 #include <cucascade/exec/invocable.hpp>
 
 #include <cuda_runtime.h>
@@ -57,6 +58,8 @@ static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
 static_assert(std::atomic<cudaError_t>::is_always_lock_free);
 
 namespace detail {
+struct device_lanes;
+
 // Deterministic error/lifetime tests can substitute this small runtime seam.
 // An alternative must obey CUDA's exactly-once, in-stream callback ordering.
 struct completion_cuda_api {
@@ -316,10 +319,15 @@ class retire_lane {
 
  private:
   friend class submission;
+  friend struct detail::device_lanes;
+  friend class cuda_event_completion_poll;
   std::uint64_t completed() const noexcept
   {
-    return std::max(slot_.completed.load(std::memory_order_acquire),
-                    recovered_.load(std::memory_order_acquire));
+    auto const delivered = slot_.completed.load(std::memory_order_acquire);
+    auto const recovered = recovered_.load(std::memory_order_acquire);
+    // A sync may recover the single uninstalled tail ticket. All earlier
+    // callbacks must first publish their last access to slot_.
+    return recovered == delivered + 1 ? recovered : delivered;
   }
   void remember_host_error(cudaError_t error) noexcept
   {
@@ -415,6 +423,8 @@ class retire_lane {
   std::atomic<cudaError_t> enqueue_error_{cudaSuccess};
   std::atomic<std::uint64_t> failed_enqueue_ticket_{no_pending_v};
   std::atomic<std::uint64_t> recovered_{0};
+  int device_{-1};  // registration key, immutable once published
+  std::atomic<cudaError_t> missing_tail_{cudaSuccess};
   alignas(cacheline_v) std::mutex pending_m_;
   std::list<detail::pending_entry> pending_;
   std::uint64_t active_ticket_{no_pending_v};
@@ -473,19 +483,26 @@ class cuda_event_completion_poll {
   // Thread-safe with registration/draining. The returned reference remains valid
   // until registry destruction. Throws logic_error after detach, or bad_alloc on
   // allocation failure/when max_lanes_v distinct streams are already registered.
-  retire_lane& lane_for(cudaStream_t stream)
+  retire_lane& lane_for(cudaStream_t stream) { return register_lane(stream, -1); }
+
+ private:
+  friend struct detail::device_lanes;
+  retire_lane& register_lane(cudaStream_t stream, int device)
   {
     std::lock_guard lock(reg_m_);
     if (detached_) { throw std::logic_error("registration after completion registry detach"); }
     const auto count = count_.load(std::memory_order_relaxed);
     for (std::size_t i = 0; i < count; ++i) {
-      if (lanes_[i]->stream() == stream) { return *lanes_[i]; }
+      if (lanes_[i]->stream() == stream && lanes_[i]->device_ == device) { return *lanes_[i]; }
     }
     if (count == max_lanes_v) { throw std::bad_alloc{}; }
-    lanes_[count] = std::make_unique<retire_lane>(stream, api_, &retired_);
+    lanes_[count]          = std::make_unique<retire_lane>(stream, api_, &retired_);
+    lanes_[count]->device_ = device;
     count_.store(count + 1, std::memory_order_release);
     return *lanes_[count];
   }
+
+ public:
   // Closes registration, then fences each lane's CUDA API calls/submissions.
   // May block behind submitters. Does not establish completion (see retire_lane).
   void detach() noexcept
@@ -601,6 +618,98 @@ class cuda_event_completion_poll {
   std::atomic<std::size_t> count_{0};
   std::mutex reg_m_;
   bool detached_{false};
+};
+
+// The cache spans devices. Waiters may poll a different GPU on each pass.
+struct detail::device_lanes {
+  static retire_lane& get(cuda_event_completion_poll& poll, cudaStream_t stream, int device)
+  {
+    return poll.register_lane(stream, device);
+  }
+
+  // Called by the producer after failed commit. A recovered ticket can
+  // already be draining, so never overwrite its state in that case.
+  static void publish_failure(retire_lane& lane, cudaError_t status) noexcept
+  {
+    if (lane.recovered_.load(std::memory_order_acquire) == 0) {
+      lane.missing_tail_.store(status, std::memory_order_release);
+    }
+  }
+
+  // A failure to select the target GPU says nothing about its DMA. Only the
+  // actual query can prove completion, even when a device API reports a
+  // terminal error from earlier work on a different GPU.
+  template <typename Query>
+  static cudaError_t query_on_device(int device, Query query) noexcept
+  {
+    int previous = -1;
+    if (cudaGetDevice(&previous) != cudaSuccess ||
+        (previous != device && cudaSetDevice(device) != cudaSuccess)) {
+      std::ignore = cudaGetLastError();
+      return cudaErrorNotReady;
+    }
+    auto const rc = query();
+    if (rc != cudaSuccess && rc != cudaErrorNotReady) { std::ignore = cudaGetLastError(); }
+    if (previous != device) { std::ignore = cudaSetDevice(previous); }
+    return rc;
+  }
+
+  static cudaError_t poll_tail_stream(retire_lane& lane) noexcept
+  {
+    std::unique_lock lock(lane.submit_m_, std::try_to_lock);
+    if (!lock.owns_lock() || lane.detached_) { return cudaErrorNotReady; }
+    auto query = [&lane]() noexcept { return lane.api_.query(lane.stream_); };
+    if (lane.api_.query != &cudaStreamQuery || lane.device_ < 0) { return query(); }
+    return query_on_device(lane.device_, query);
+  }
+
+  // Any waiter may settle a missing tail, including when all waiters are
+  // occupied by other streams. Never manufacture completion of an installed
+  // callback: it can still be accessing the lane's slot after a device error.
+  // Never retire an uninstalled tail on a non-terminal error until DMA stop is
+  // proven (terminal CUDA status or stream query returning cudaSuccess), so
+  // neither pinned HOST sources nor caller DEVICE destinations are released
+  // while DMA could still run.
+  static std::size_t drain(cuda_event_completion_poll& poll) noexcept
+  {
+    std::size_t retired = 0;
+    auto const n        = poll.count_.load(std::memory_order_acquire);
+    for (std::size_t i = 0; i < n; ++i) {
+      auto& lane = *poll.lanes_[i];
+      retired += lane.drain();
+      if (lane.missing_tail_.load(std::memory_order_acquire) == cudaSuccess) { continue; }
+      auto const ticket = lane.failed_enqueue_ticket_.load(std::memory_order_relaxed);
+      if (lane.slot_.completed.load(std::memory_order_acquire) != ticket - 1 ||
+          lane.oldest_pending_locked() != ticket ||
+          lane.draining_.test_and_set(std::memory_order_acquire)) {
+        continue;
+      }
+      auto const current_status = lane.missing_tail_.load(std::memory_order_acquire);
+      if (current_status != cudaSuccess && lane.oldest_pending_locked() == ticket) {
+        cudaError_t retire_status = current_status;
+        bool dma_stopped          = cucascade::terminal_cuda_status(current_status);
+        if (!dma_stopped && cucascade::terminal_cuda_status(lane.enqueue_error())) {
+          dma_stopped   = true;
+          retire_status = lane.enqueue_error();
+        }
+        if (!dma_stopped) {
+          auto const q = poll_tail_stream(lane);
+          if (q == cudaSuccess) {
+            dma_stopped = true;
+          } else if (cucascade::terminal_cuda_status(q)) {
+            dma_stopped   = true;
+            retire_status = q;
+          }
+        }
+        if (dma_stopped) {
+          lane.missing_tail_.store(cudaSuccess, std::memory_order_release);
+          retired += lane.drain_owned(ticket, true, retire_status);
+        }
+      }
+      lane.release_drainer();
+    }
+    return retired;
+  }
 };
 
 }  // namespace cucascade::exec

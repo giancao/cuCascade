@@ -24,6 +24,7 @@
 #include <cucascade/io/uring/config.hpp>
 
 #include <cstddef>
+#include <cstdint>
 
 namespace cucascade::io {
 
@@ -39,6 +40,19 @@ enum class io_backend {
   /// local paths resolve to nothing rather than to another backend.
   cufile,
 };
+
+/// Local read-path provider selected when @c io_config::backend == @ref io_backend::native.
+enum class local_read_provider_type : std::uint8_t {
+  /// cuCascade's native @c uring_ioctx.
+  native,
+  /// KvikIO-backed standalone read-only @c kvikio_local_ioctx (requires
+  /// @c CUCASCADE_ENABLE_KVIKIO_LOCAL_READS=ON at build time).
+  kvikio,
+};
+
+/// Whether this cuCascade build includes @c kvikio_local_ioctx
+/// (@c CUCASCADE_ENABLE_KVIKIO_LOCAL_READS).
+[[nodiscard]] bool kvikio_local_reads_available() noexcept;
 
 /**
  * @brief Top-level configuration for the cucascade::io datasource layer.
@@ -66,6 +80,11 @@ enum class io_backend {
 struct io_config {
   /// IO backend that serves managed reads.
   io_backend backend{io_backend::native};
+
+  /// Provider used for local managed reads when @c backend == @ref io_backend::native.
+  /// DISK spill contexts (@c make_disk_io_context) always use native @c uring_ioctx /
+  /// @c cufile_ioctx and never consult this field.
+  local_read_provider_type local_read_provider{local_read_provider_type::native};
 
   /// Number of uring reactor worker threads for the local-disk IO path.  When the
   /// reservation manager has GPU spaces, @c make_uring_ioctx_factory spreads them over the

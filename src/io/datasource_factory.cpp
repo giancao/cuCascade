@@ -27,6 +27,9 @@
 #include <cucascade/io/rest/rest_ioctx.hpp>
 #include <cucascade/io/rest/s3/sigv4_authorizer.hpp>
 #include <cucascade/io/rest/s3/static_credentials.hpp>
+#ifdef CUCASCADE_ENABLE_KVIKIO_LOCAL_READS
+#include <cucascade/io/uring/kvikio_local_ioctx.hpp>
+#endif
 #include <cucascade/io/uring/uring_ioctx.hpp>
 #include <cucascade/log/logging.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
@@ -35,6 +38,8 @@
 #include <cucascade/memory/net_topology.hpp>
 #include <cucascade/memory/topology_discovery.hpp>
 #include <cucascade/memory/topology_index.hpp>
+
+#include <sched.h>
 
 #include <algorithm>
 #include <cctype>
@@ -62,6 +67,30 @@ cucascade::memory::fixed_size_host_memory_resource* first_host_resource(
   return host_spaces.front()->get_memory_resource_of<cucascade::memory::Tier::HOST>();
 }
 
+/// Intersect a NUMA node's CPU list with the current process affinity mask so
+/// both native @c uring_ioctx and @c kvikio_local_ioctx apply identical CPU
+/// placement rules under @c taskset / container cpusets (R09 A/B symmetry).
+std::vector<int> intersect_with_process_affinity(std::vector<int> const& requested)
+{
+  if (requested.empty()) { return {}; }
+  cpu_set_t mask;
+  CPU_ZERO(&mask);
+  if (::sched_getaffinity(0, sizeof(mask), &mask) != 0) { return {}; }
+  std::vector<int> result;
+  result.reserve(requested.size());
+  for (int const cpu : requested) {
+    if (cpu >= 0 && cpu < CPU_SETSIZE && CPU_ISSET(static_cast<std::size_t>(cpu), &mask)) {
+      result.push_back(cpu);
+    }
+  }
+  if (result.empty()) {
+    CUCASCADE_LOG_WARN(
+      "datasource_factory: NUMA CPU list has empty intersection with process affinity; "
+      "leaving reactor workers unpinned");
+  }
+  return result;
+}
+
 /// One uring device group per GPU-tier memory space of @p rm (none: an empty
 /// result).  A group stages through the HOST space of its GPU's NUMA node and
 /// runs on that node's CPUs; a GPU whose node is unknown, or has no HOST space,
@@ -84,11 +113,35 @@ std::vector<uring::uring_ioctx::device_group> uring_device_groups(
       }
     }
     groups.push_back({gpu,
-                      cucascade::memory::cpus_of_numa_node(numa),
+                      intersect_with_process_affinity(cucascade::memory::cpus_of_numa_node(numa)),
                       std::make_shared<uring::uring_reactor::reactor_context>(cfg, mr)});
   }
   return groups;
 }
+
+#ifdef CUCASCADE_ENABLE_KVIKIO_LOCAL_READS
+std::vector<uring::kvikio_local_ioctx::device_group> kvikio_device_groups(
+  cucascade::memory::memory_reservation_manager& rm,
+  cucascade::memory::fixed_size_host_memory_resource* fallback_mr)
+{
+  cucascade::memory::topology_index const index{cucascade::memory::process_topology(), rm};
+
+  std::vector<uring::kvikio_local_ioctx::device_group> groups;
+  for (int const gpu : index.gpu_ids()) {
+    int const numa = index.numa_node_of(gpu);
+    auto* mr       = fallback_mr;
+    for (auto const* space : rm.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST)) {
+      if (numa >= 0 && space->get_device_id() == numa) {
+        mr = space->get_memory_resource_of<cucascade::memory::Tier::HOST>();
+        break;
+      }
+    }
+    groups.push_back(
+      {gpu, intersect_with_process_affinity(cucascade::memory::cpus_of_numa_node(numa)), mr});
+  }
+  return groups;
+}
+#endif
 
 /// Build a SigV4 authorizer from the object-store credentials, or nullptr when
 /// the store is not configured (empty endpoint / credentials / region — which
@@ -111,6 +164,15 @@ std::shared_ptr<rest::request_authorizer> make_s3_authorizer(const object_store_
 }
 
 }  // namespace
+
+bool kvikio_local_reads_available() noexcept
+{
+#ifdef CUCASCADE_ENABLE_KVIKIO_LOCAL_READS
+  return true;
+#else
+  return false;
+#endif
+}
 
 using scheme_checker_type = io_context_registry::scheme_checker_type;
 using factory_type        = io_context_registry::factory_type;
@@ -135,21 +197,56 @@ factory_type make_uring_ioctx_factory(
   return [&reservation_manager](const io_config& config) -> std::shared_ptr<ioctx> {
     try {
       auto* host_mr = first_host_resource(reservation_manager);
+      if (config.local_read_provider == local_read_provider_type::kvikio) {
+#ifdef CUCASCADE_ENABLE_KVIKIO_LOCAL_READS
+        std::shared_ptr<uring::kvikio_local_ioctx> kv_ctx;
+        auto const groups = kvikio_device_groups(reservation_manager, host_mr);
+        if (!groups.empty()) {
+          if (host_mr == nullptr) {
+            CUCASCADE_LOG_ERROR(
+              "make_uring_ioctx_factory: kvikio local provider requires a HOST-tier memory "
+              "resource when GPU spaces are present");
+            return nullptr;
+          }
+          auto const readers = std::max<std::size_t>(1, config.uring_n_reactors / groups.size());
+          kv_ctx             = uring::kvikio_local_ioctx::create(
+            groups, readers, config.uring, &reservation_manager.get_lifetime_domain());
+        } else {
+          // 0-GPU host-only context: works even when host_mr is null.
+          kv_ctx = uring::kvikio_local_ioctx::create(config.uring_n_reactors,
+                                                     config.uring,
+                                                     host_mr,
+                                                     &reservation_manager.get_lifetime_domain());
+        }
+        kv_ctx->set_attribution_role(io_attribution_role::scan_kvikio);
+        return kv_ctx;
+#else
+        CUCASCADE_LOG_ERROR(
+          "make_uring_ioctx_factory: local_read_provider::kvikio requested, but cuCascade was "
+          "built with CUCASCADE_ENABLE_KVIKIO_LOCAL_READS=OFF");
+        return nullptr;
+#endif
+      }
+
       if (host_mr == nullptr) {
         CUCASCADE_LOG_ERROR(
           "make_uring_ioctx_factory: no HOST-tier memory resource for the reactor staging");
         return nullptr;
       }
-      // With GPUs: the read reactors spread over the GPUs, plus a write reactor
-      // each, placed on the GPU's NUMA node.
+      // Native cuCascade uring_ioctx: with GPUs, read reactors spread over the GPUs plus a write
+      // reactor each placed on the GPU's NUMA node.
+      std::shared_ptr<uring::uring_ioctx> io_ctx;
       if (auto const groups = uring_device_groups(reservation_manager, config.uring, host_mr);
           !groups.empty()) {
         auto const readers = std::max<std::size_t>(1, config.uring_n_reactors / groups.size());
-        return std::make_shared<uring::uring_ioctx>(groups, readers);
+        io_ctx             = std::make_shared<uring::uring_ioctx>(groups, readers);
+      } else {
+        // One reactor_context shares config and the pinned staging resource.
+        auto ctx = std::make_shared<uring::uring_reactor::reactor_context>(config.uring, host_mr);
+        io_ctx   = std::make_shared<uring::uring_ioctx>(config.uring_n_reactors, std::move(ctx));
       }
-      // One reactor_context shares config and the pinned staging resource.
-      auto ctx = std::make_shared<uring::uring_reactor::reactor_context>(config.uring, host_mr);
-      return std::make_shared<uring::uring_ioctx>(config.uring_n_reactors, std::move(ctx));
+      io_ctx->set_attribution_role(io_attribution_role::scan_native);
+      return io_ctx;
     } catch (const std::exception& e) {
       CUCASCADE_LOG_ERROR("make_uring_ioctx_factory: construction failed: {}", e.what());
       return nullptr;
@@ -203,6 +300,17 @@ io_context_registry::io_context_registry(
       "backend (cufile.h was not found at configure time)");
   }
 #endif
+  if (_prefer_cufile && _config.local_read_provider == local_read_provider_type::kvikio) {
+    throw std::invalid_argument(
+      "io_context_registry: local_read_provider::kvikio cannot be combined with "
+      "io_backend::cufile (requires io_backend::native)");
+  }
+  if (_config.local_read_provider == local_read_provider_type::kvikio &&
+      !kvikio_local_reads_available()) {
+    throw std::invalid_argument(
+      "io_context_registry: local_read_provider::kvikio requested, but this cuCascade build was "
+      "configured with CUCASCADE_ENABLE_KVIKIO_LOCAL_READS=OFF");
+  }
   // uring / rest claim paths via their reactor's static supports() (local
   // files and s3:// URLs respectively).  There is no catch-all: a path no
   // backend claims resolves to nothing.  cufile claims local regular files like

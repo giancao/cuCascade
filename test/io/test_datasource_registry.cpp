@@ -260,3 +260,35 @@ TEST_CASE("cufile backend is refused by a build without cuFile", "[io][registry]
                   std::invalid_argument);
 }
 #endif
+
+TEST_CASE("kvikio local read provider validation in io_context_registry (R10)",
+          "[io][registry][kvikio]")
+{
+#ifdef CUCASCADE_ENABLE_KVIKIO_LOCAL_READS
+  CHECK(cucascade::io::kvikio_local_reads_available());
+#else
+  CHECK_FALSE(cucascade::io::kvikio_local_reads_available());
+#endif
+
+  memory_reservation_manager manager(std::vector<memory_space_config>{
+    disk_memory_space_config{.disk_id = 0, .memory_capacity = 1UL << 20, .mount_paths = "/tmp"}});
+
+  // backend=cufile cannot be combined with local_read_provider=kvikio in any build.
+  {
+    io_config bad{};
+    bad.backend             = io_backend::cufile;
+    bad.local_read_provider = cucascade::io::local_read_provider_type::kvikio;
+    CHECK_THROWS_AS(io_context_registry(bad, manager), std::invalid_argument);
+  }
+
+#ifndef CUCASCADE_ENABLE_KVIKIO_LOCAL_READS
+  // OFF build must reject local_read_provider=kvikio at both registry and factory entry points.
+  {
+    io_config kv{};
+    kv.backend             = io_backend::native;
+    kv.local_read_provider = cucascade::io::local_read_provider_type::kvikio;
+    CHECK_THROWS_AS(io_context_registry(kv, manager), std::invalid_argument);
+    CHECK(cucascade::io::make_uring_ioctx_factory(manager)(kv) == nullptr);
+  }
+#endif
+}
