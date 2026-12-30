@@ -17,6 +17,7 @@
 
 #include "io/uring/kvikio_test_hooks.hpp"
 #include "utils/allocation_counter.hpp"
+#include "utils/child_test_runner.hpp"
 #include "utils/cuda_test_utils.hpp"
 #include "utils/test_memory_resources.hpp"
 
@@ -317,6 +318,29 @@ TEST_CASE("kvikio_local_ioctx single-lifecycle shutdown and post-shutdown reject
   CHECK_THROWS_AS(ctx2->host_read_io(*obj, 0, 0, buf.data()), std::invalid_argument);
   CHECK_THROWS_AS(std::move(ctx2->mixed_readv_async_io(*obj, {})).get(), std::invalid_argument);
   ctx2->shutdown();
+}
+
+TEST_CASE("kvikio_local_ioctx rejection allows reentrant shutdown", "[kvikio][uring][io]")
+{
+  if (cucascade::test::run_in_child("CUCASCADE_KVIKIO_LOCAL_REJECTION", std::chrono::seconds{20})) {
+    return;
+  }
+  scratch_file const file{4096};
+  auto ctx = kvikio_local_ioctx::create(1, {}, nullptr, nullptr);
+  ctx->start();
+  auto obj = ctx->open_io_object(file.path);
+  ctx->shutdown();
+  std::uint8_t byte{};
+  std::size_t rejected = 0;
+  std::vector<prepared_io_slice> slices;
+  slices.emplace_back(range{0, 1}, host_buffer{&byte}).on_complete =
+    std::make_shared<prepared_io_completion>([&](auto, bool ok) noexcept {
+      if (!ok) { ++rejected; }
+      ctx->shutdown();
+    });
+  CHECK_THROWS_AS(ctx->mixed_readv_async_io(*obj, std::move(slices)).get(), std::system_error);
+  CHECK(rejected == 1);
+  CHECK(ctx->attribution_snapshot().canceled_count == 1);
 }
 
 TEST_CASE("kvikio_local_ioctx defers worker/inline self-destruction without deadlocking (R01/R02)",

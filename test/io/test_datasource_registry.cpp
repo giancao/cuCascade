@@ -293,6 +293,7 @@ TEST_CASE("kvikio provider validation in io_context_registry (R10)", "[io][regis
     kv.object_store.access_key = "ak";
     kv.object_store.secret_key = "sk";
     CHECK(cucascade::io::make_rest_ioctx_factory(manager)(kv) == nullptr);
+    CHECK(cucascade::io::planned_rest_host_staging_bytes(kv, manager) == 0);
   }
 #endif
 }

@@ -33,6 +33,7 @@
 #include "io/rest/shared_services.hpp"
 #include "rest_contract_test_utils.hpp"
 #include "utils/child_test_runner.hpp"
+#include "utils/hardware_requirements.hpp"
 
 #include <cucascade/exec/thread_util.hpp>
 #include <cucascade/io/io_context.hpp>
@@ -768,6 +769,45 @@ TEST_CASE("rest pool size follows the placement plan; auto (0) sizes from the NI
   CHECK(configured.placement().plan.n_reactors == 3);
   CHECK(autosized.placement().plan.n_reactors == expected.n_reactors);
   CHECK(autosized.placement().plan.pin_cpus == expected.pin_cpus);
+}
+
+TEST_CASE("explicit REST placement applies a shared CPU mask and rejects a disjoint start",
+          "[rest][placement]")
+{
+  namespace tu       = cucascade::exec::thread_util;
+  auto const allowed = tu::get_current_thread_affinity();
+  if (allowed.size() < 2) { CUCASCADE_SKIP_MISSING_HARDWARE("requires two allowed CPUs"); }
+  auto cfg = rest_contract_config();
+  cfg.cpus = {allowed.back(), allowed.front()};
+  loopback_range_server server(rest_test_payload(64));
+  auto const make_context = [&] {
+    return std::make_shared<rest_reactor::reactor_context>(
+      cfg, std::make_shared<list_capable_mock_authorizer>(server.endpoint()));
+  };
+  {
+    probed_ioctx pool{3, make_context()};
+    REQUIRE(pool.placement().plan.pin_cpus == cfg.cpus);
+    pool.start();
+    for (int i = 0; i < 3; ++i) {
+      auto const tid = thread_named("rest-" + std::to_string(i) + "_worker");
+      REQUIRE(tid > 0);
+      cpu_set_t set{};
+      REQUIRE(::sched_getaffinity(tid, sizeof(set), &set) == 0);
+      CHECK(CPU_COUNT(&set) == 2);
+      for (int cpu : cfg.cpus) {
+        CHECK(CPU_ISSET(static_cast<unsigned>(cpu), &set));
+      }
+    }
+    pool.shutdown();
+  }
+  cfg.cpus = {allowed.back()};
+  probed_ioctx pool{1, make_context()};
+  auto const narrow = std::vector<int>{allowed.front()};
+  tu::scoped_thread_affinity affinity(narrow);
+  REQUIRE(tu::get_current_thread_affinity() == narrow);
+  CHECK_THROWS_AS(pool.start(), std::runtime_error);
+  CHECK(tu::get_current_thread_affinity() == narrow);
+  CHECK(thread_named("rest-0_worker") == -1);
 }
 
 TEST_CASE("rest reactor threads pin themselves to their planned CPU before serving",

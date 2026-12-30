@@ -448,8 +448,7 @@ exec::semi_future<std::size_t> kvikio_local_ioctx::mixed_readv_async_io(
   } catch (...) {
     auto err = std::current_exception();
     io_attribution_commit{attribution_ledger(), attribution_role()}.commit_failure(err);
-    adapter::fail_unsubmitted_slices(input_slices);
-    return exec::make_semi_future<std::size_t>(std::move(err));
+    return adapter::reject_mixed_readv(input_slices, std::move(err));
   }
 
   std::shared_ptr<kx::IoContext> ctx;
@@ -459,8 +458,8 @@ exec::semi_future<std::size_t> kvikio_local_ioctx::mixed_readv_async_io(
     if (_state == lifecycle_state::closed || _impl == nullptr || _impl->ctx == nullptr) {
       auto err = adapter::make_canceled_ptr("kvikio_local_ioctx: context is shut down");
       io_attribution_commit{attribution_ledger(), attribution_role()}.commit_failure(err);
-      adapter::fail_unsubmitted_slices(input_slices);
-      return exec::make_semi_future<std::size_t>(std::move(err));
+      lock.unlock();  // A rejection callback may re-enter shutdown().
+      return adapter::reject_mixed_readv(input_slices, std::move(err));
     }
     _impl->tracker.submitting.fetch_add(1, std::memory_order_relaxed);
     submission.owner = &_impl->tracker;

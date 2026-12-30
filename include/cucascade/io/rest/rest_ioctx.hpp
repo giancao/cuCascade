@@ -40,6 +40,10 @@
 #include <string_view>
 #include <vector>
 
+namespace cucascade::io {
+enum class io_provider_type : std::uint8_t;
+}
+
 namespace cucascade::io::rest {
 
 // ---------------------------------------------------------------------------
@@ -83,6 +87,9 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
   /// @c rest.fan_out exceeds a positive @p n_reactors (the default fan-out of 2 is clamped to a
   /// one-reactor pool instead, as the former hard-coded fan-out was).
   rest_ioctx(std::size_t n_reactors, std::shared_ptr<rest_reactor::reactor_context> ctx);
+
+  /// A requested CPU binding failure stops the whole pool and propagates to the caller.
+  void start() override;
 
   /// Counters of the whole pool: the reactors' @c transport_stats summed (extremes for the MSS
   /// and in-flight peaks).  A snapshot; safe while the pool runs.
@@ -276,7 +283,8 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
 /**
  * @brief The CPUs a REST pool built now from the calling thread would pin its reactors to.
  *
- * Runs the planning a @ref rest_ioctx constructor runs (the egress NIC from
+ * An explicit @c cfg.cpus mask takes precedence and must overlap the caller's affinity.
+ * Otherwise runs the planning a @ref rest_ioctx constructor runs (the egress NIC from
  * @c cfg.interface, its queue-IRQ steering, @c cfg.pin_to_irq_cpus, @p n_reactors with 0 =
  * sized from the NIC) without starting anything.  Sorted and unique; empty when the pool would
  * run unpinned.  An embedder that sizes its own thread pools before the REST pool exists uses
@@ -285,5 +293,11 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
  * it, exactly as for the pool.
  */
 [[nodiscard]] std::vector<int> planned_reactor_cpus(std::size_t n_reactors, config const& cfg);
+
+/// Preview the selected provider under the same affinity as startup. A disabled KvikIO
+/// provider throws std::invalid_argument.
+[[nodiscard]] std::vector<int> planned_reactor_cpus(io_provider_type provider,
+                                                    std::size_t n_reactors,
+                                                    config const& cfg);
 
 }  // namespace cucascade::io::rest

@@ -15,8 +15,12 @@
  * limitations under the License.
  */
 
+#include "log/log_test_utils.hpp"
 #include "loopback_range_server.hpp"
+#include "utils/allocation_counter.hpp"
+#include "utils/child_test_runner.hpp"
 #include "utils/cuda_test_utils.hpp"
+#include "utils/hardware_requirements.hpp"
 #include "utils/test_memory_resources.hpp"
 
 #include <cucascade/cuda/stream.hpp>
@@ -40,17 +44,22 @@
 #include <cucascade/memory/memory_space.hpp>
 #include <cucascade/memory/reservation_manager_configurator.hpp>
 
-#include <catch2/catch_all.hpp>
 #include <cuda_runtime.h>
 
+#include <catch2/catch_all.hpp>
+#include <unistd.h>
+
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
-#include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -85,9 +94,16 @@ namespace tls = cucascade::io::tls;
 namespace pki = cucascade::test::tls;
 using namespace std::chrono_literals;
 
+// Only create() wires the owning domain and deferred deleter.
+template <typename T>
+concept bypasses_factory = requires(cucascade::io::rest::config const& cfg) {
+  T({}, 1, cfg, {}, nullptr, 0, nullptr, false);
+};
+static_assert(!bypasses_factory<kvikio_rest_ioctx>);
+
 [[nodiscard]] std::uint8_t byte_at(std::size_t off) noexcept
 {
-  return static_cast<std::uint8_t>((off * 2654435761ULL) >> 11);
+  return static_cast<std::uint8_t>(((off * 2654435761ULL) >> 11) ^ (off >> 19));
 }
 
 [[nodiscard]] std::vector<std::uint8_t> make_payload(std::size_t bytes)
@@ -133,20 +149,20 @@ using namespace std::chrono_literals;
 [[nodiscard]] cucascade::io::rest::config make_fast_rest_config()
 {
   cucascade::io::rest::config cfg{};
-  cfg.pin_to_irq_cpus     = false;
-  cfg.max_connections     = 8;
-  cfg.queue_depth         = 64;
-  cfg.connect_timeout     = 5000ms;
-  cfg.request_timeout_s   = 10;
-  cfg.retry_backoff_base  = 10ms;
-  cfg.retry_jitter        = 5ms;
-  cfg.max_retry_attempts  = 2;
-  cfg.footer_probe_bytes  = 4096;
+  cfg.pin_to_irq_cpus    = false;
+  cfg.max_connections    = 8;
+  cfg.queue_depth        = 64;
+  cfg.connect_timeout    = 5000ms;
+  cfg.request_timeout_s  = 10;
+  cfg.retry_backoff_base = 10ms;
+  cfg.retry_jitter       = 5ms;
+  cfg.max_retry_attempts = 2;
+  cfg.footer_probe_bytes = 4096;
   return cfg;
 }
 
 [[nodiscard]] std::unique_ptr<cucascade::memory::memory_reservation_manager> make_single_gpu_rm(
-  std::size_t host_capacity = std::size_t{256} << 20)
+  std::size_t host_capacity = std::size_t{256} << 20, bool portable = true)
 {
   cucascade::memory::reservation_manager_configurator builder;
   builder.set_number_of_gpus(1)
@@ -156,7 +172,7 @@ using namespace std::chrono_literals;
     .set_per_numa_region_capacity(host_capacity)
     .use_gpu_id_as_host_id()
     .set_reservation_fraction_per_numa_region(1.0)
-    .set_host_portability(true);
+    .set_host_portability(portable);
   return std::make_unique<cucascade::memory::memory_reservation_manager>(builder.build());
 }
 
@@ -228,7 +244,8 @@ TEST_CASE("kvikio_rest_ioctx host-only reads, open hints, warmup, and lifecycle 
 
   // Footer probe open captures trailing window and serves tail reads with zero extra GETs.
   auto const gets_before_probe = server.get_count();
-  auto obj_probe = ctx->open_io_object("s3://bucket/probed.parquet", open_hint::parquet_footer_probe);
+  auto obj_probe =
+    ctx->open_io_object("s3://bucket/probed.parquet", open_hint::parquet_footer_probe);
   REQUIRE(obj_probe != nullptr);
   CHECK(obj_probe->size() == obj_bytes);
   CHECK(obj_probe->retained_bytes() == cfg.footer_probe_bytes);
@@ -321,9 +338,9 @@ TEST_CASE("kvikio_rest_ioctx polymorphic control plane: LIST and resolve_footer_
   loopback_range_server server{make_payload(obj_bytes), fault, listed};
 
   cucascade::memory::lifetime_domain domain;
-  auto cfg = make_fast_rest_config();
+  auto cfg               = make_fast_rest_config();
   cfg.footer_probe_bytes = 4096;
-  auto os  = make_os_config(server.endpoint(), object_store_config::signing_mode::header);
+  auto os = make_os_config(server.endpoint(), object_store_config::signing_mode::header);
 
   std::shared_ptr<cucascade::io::ioctx> base_ctx =
     kvikio_rest_ioctx::create(2, cfg, os, nullptr, &domain);
@@ -340,10 +357,7 @@ TEST_CASE("kvikio_rest_ioctx polymorphic control plane: LIST and resolve_footer_
 
   std::size_t paged_seen = 0;
   base_ctx->list_objects_paged(
-    "test-bucket",
-    "dir/",
-    10,
-    [&](cucascade::io::rest::s3::list_objects_v2_page const& page) {
+    "test-bucket", "dir/", 10, [&](cucascade::io::rest::s3::list_objects_v2_page const& page) {
       paged_seen += page.entries.size();
       return true;
     });
@@ -373,7 +387,131 @@ TEST_CASE("kvikio_rest_ioctx polymorphic control plane: LIST and resolve_footer_
   CHECK(base_ctx->footer_stash_reserved_bytes() == 0);
   CHECK(base_ctx->footer_stash_reserved_peak_bytes() >= cfg.footer_probe_bytes);
 
+  // Fail the last allocation before the first callback (the wrapper for the footer lease).
+  auto resolve = [&](std::size_t fail_at) {
+    std::size_t first  = 0;
+    std::size_t count  = 0;
+    std::size_t errors = 0;
+    {
+      cucascade::test::scoped_allocation_counter alloc;
+      alloc.fail_at(fail_at);
+      base_ctx->resolve_footer_objects(paths, [&](footer_resolve_result res) {
+        if (count++ == 0) { first = alloc.count(); }
+        if (res.error) {
+          ++errors;
+          CHECK_FALSE(res.object);
+          CHECK_FALSE(res.footer);
+          CHECK_THROWS_AS(std::rethrow_exception(res.error), std::bad_alloc);
+        }
+      });
+    }
+    CHECK(count == paths.size());
+    CHECK(errors == (fail_at ? 1 : 0));
+    CHECK(base_ctx->footer_stash_reserved_bytes() == 0);
+    return first;
+  };
+  auto const lease_alloc = resolve(0);
+  REQUIRE(lease_alloc > 0);
+  resolve(lease_alloc);
   base_ctx->shutdown();
+}
+
+TEST_CASE("kvikio callbacks can request shutdown without waiting on themselves",
+          "[kvikio][rest][io]")
+{
+  if (cucascade::test::run_in_child("CUCASCADE_KVIKIO_REENTRY_CHILD", 25s)) { return; }
+  loopback_range_server server{make_payload(8192), {}, {listed_object{"key", 8192}}};
+  cucascade::memory::lifetime_domain domain;
+  auto const os = make_os_config(server.endpoint());
+  auto start    = [&] {
+    auto ctx = kvikio_rest_ioctx::create(1, make_fast_rest_config(), os, nullptr, &domain);
+    ctx->start();
+    return ctx;
+  };
+  auto ctx          = start();
+  auto obj          = ctx->open_io_object("s3://bucket/key", 8192);
+  std::size_t calls = 0;
+  ctx->list_objects_paged("bucket", "", 1, [&](auto const&) {
+    ++calls;
+    ctx->shutdown();
+    return false;
+  });
+  CHECK(calls == 1);
+  ctx->shutdown();
+
+  std::uint8_t byte{};
+  std::vector<cucascade::io::prepared_io_slice> slices;
+  bool succeeded = true;
+  // After the final callback even the error result must be ready without allocating.
+  auto submit = [&](std::size_t offset) {
+    auto& slice =
+      slices.emplace_back(cucascade::io::range{offset, 1}, cucascade::io::host_buffer{&byte});
+    cucascade::test::scoped_allocation_counter alloc;
+    slice.on_complete =
+      std::make_shared<cucascade::io::prepared_io_completion>([&](auto, bool ok) noexcept {
+        ++calls;
+        succeeded = ok;
+        ctx->shutdown();
+        alloc.fail_at(alloc.count() + 1);
+      });
+    return ctx->mixed_readv_async_io(*obj, std::move(slices));
+  };
+  auto const canceled = ctx->attribution_snapshot().canceled_count;
+  CHECK_THROWS_AS(submit(0).get(), std::system_error);
+  CHECK(ctx->attribution_snapshot().canceled_count == canceled + 1);
+  CHECK(calls == 2);
+  CHECK_FALSE(succeeded);
+
+  ctx = start();
+  obj = ctx->open_io_object("s3://bucket/key", 8192);
+  slices.clear();
+  CHECK(submit(8192).get() == 0);
+  CHECK(calls == 3);
+  CHECK_FALSE(succeeded);
+  ctx->shutdown();
+
+  ctx = start();
+  std::vector<std::string> paths{"s3://bucket/key"};
+  cucascade::io::rest::shared_byte_span lease;
+  ctx->resolve_footer_objects(paths, [&](footer_resolve_result result) {
+    ++calls;
+    lease = std::move(result.footer);
+    ctx->shutdown();
+    ctx.reset();
+  });
+  CHECK(calls == 4);
+  ctx = start();
+  try {
+    ctx->list_objects_paged("bucket", "", 1, [&](auto const&) -> bool {
+      ctx->shutdown();
+      throw std::out_of_range("list sink");
+    });
+    FAIL("expected the original sink exception");
+  } catch (std::out_of_range const& e) {
+    CHECK(std::string_view{e.what()} == "list sink");
+  }
+  ctx->shutdown();
+
+  ctx = start();
+  paths.emplace_back("s3://bucket/second");
+  std::array<int, 2> seen{};
+  try {
+    ctx->resolve_footer_objects(paths, [&](footer_resolve_result result) {
+      ++seen.at(result.index);
+      ctx->shutdown();
+      throw std::out_of_range(calls++ == 4 ? "first result" : "sibling");
+    });
+    FAIL("expected the first callback exception");
+  } catch (std::out_of_range const& e) {
+    CHECK(std::string_view{e.what()} == "first result");
+  }
+  CHECK(seen == std::array<int, 2>{1, 1});
+  ctx->shutdown();
+  CHECK(ctx->footer_stash_reserved_bytes() == 0);
+  ctx.reset();
+  domain.drain_and_stop();
+  REQUIRE(lease);
+  CHECK(holds_bytes(lease->data(), 4096, lease->size()));
 }
 
 TEST_CASE("kvikio_rest_ioctx translates 412 ObjectChangedError and isolates weak ETags",
@@ -413,6 +551,16 @@ TEST_CASE("kvikio_rest_ioctx translates 412 ObjectChangedError and isolates weak
     CHECK(e.expected_tag() == "\"v1\"");
   }
 
+  auto const url = server.endpoint() + "/bucket/changed.parquet?X-Amz-Signature=sentinel";
+  auto direct    = ctx->open_io_object(url);
+  try {
+    std::ignore = ctx->host_read(*direct, 0, buf.size(), buf.data());
+    FAIL("expected object_changed_error for the signed URL");
+  } catch (object_changed_error const& e) {
+    CHECK(e.object_path() == url);
+    CHECK(std::string_view{e.what()}.find("sentinel") == std::string_view::npos);
+  }
+
   auto weak_a = ctx->open_io_object("s3://bucket/weak.parquet");
   auto weak_b = ctx->open_io_object("s3://bucket/weak.parquet");
   CHECK_FALSE(weak_a->validation_tag_is_strong());
@@ -429,10 +577,10 @@ TEST_CASE("kvikio_rest_ioctx HTTPS end-to-end with test PKI CA verification", "[
     make_payload(obj_bytes), range_fault_policy{}, {}, {}, loopback_tls{.enabled = true}};
 
   cucascade::memory::lifetime_domain domain;
-  auto cfg         = make_fast_rest_config();
-  cfg.tls.ca_blob  = bundle.ca.cert_pem;
-  cfg.tls.verify   = true;
-  auto os          = make_os_config(server.endpoint());
+  auto cfg        = make_fast_rest_config();
+  cfg.tls.ca_blob = bundle.ca.cert_pem;
+  cfg.tls.verify  = true;
+  auto os         = make_os_config(server.endpoint());
 
   auto ctx = kvikio_rest_ioctx::create(1, cfg, os, nullptr, &domain);
   ctx->start();
@@ -442,15 +590,56 @@ TEST_CASE("kvikio_rest_ioctx HTTPS end-to-end with test PKI CA verification", "[
   REQUIRE(ctx->host_read(*obj, 0, dst.size(), dst.data()) == obj_bytes);
   CHECK(holds_bytes(dst.data(), 0, obj_bytes));
   ctx->shutdown();
+
+  // object_store_config::ca_bundle_path overrides cfg.tls.ca_file (matches rest_ioctx factory).
+  auto const ca_path = std::filesystem::temp_directory_path() /
+                       ("cucascade_kvikio_ca_" + std::to_string(::getpid()) + ".pem");
+  struct file_cleanup {
+    std::filesystem::path p;
+    ~file_cleanup()
+    {
+      std::error_code ec;
+      std::filesystem::remove(p, ec);
+    }
+  } cleanup{ca_path};
+  {
+    std::ofstream out(ca_path);
+    REQUIRE(out);
+    out << bundle.ca.cert_pem;
+  }
+  auto override_cfg          = make_fast_rest_config();
+  override_cfg.tls.ca_file   = "/nonexistent/cucascade_stale_ca.pem";
+  override_cfg.tls.verify    = true;
+  auto override_os           = make_os_config(server.endpoint());
+  override_os.ca_bundle_path = ca_path.string();
+  override_os.tls_verify     = true;
+  auto override_ctx = kvikio_rest_ioctx::create(1, override_cfg, override_os, nullptr, &domain);
+  override_ctx->start();
+  auto override_obj = override_ctx->open_io_object("s3://bucket/tls_override.parquet");
+  std::vector<std::uint8_t> dst2(obj_bytes, 0);
+  REQUIRE(override_ctx->host_read(*override_obj, 0, dst2.size(), dst2.data()) == obj_bytes);
+  CHECK(holds_bytes(dst2.data(), 0, obj_bytes));
+  override_ctx->shutdown();
 }
 
 TEST_CASE("kvikio_rest_ioctx GPU staging lifecycle, fs_cache, contention warning, and factory",
           "[kvikio][rest][io][gpu]")
 {
-  if (!has_cuda_gpu()) { SKIP("no CUDA GPU available"); }
+  if (!has_cuda_gpu()) { CUCASCADE_SKIP_MISSING_HARDWARE("no CUDA GPU available"); }
 
-  auto rm                  = make_single_gpu_rm(std::size_t{64} << 20);
-  auto* host_mr            = first_host_mr(*rm);
+  {
+    auto local               = make_single_gpu_rm(std::size_t{64} << 20, /*portable=*/false);
+    auto* pool               = first_host_mr(*local);
+    auto const before        = pool->get_available_memory();
+    auto cfg                 = make_fast_rest_config();
+    cfg.staging_budget_bytes = pool->get_block_size();
+    auto ctx                 = kvikio_rest_ioctx::create(1, cfg, {}, pool);
+    CHECK_THROWS_AS(ctx->start(), std::invalid_argument);
+    CHECK(pool->get_available_memory() == before);
+  }
+
+  auto rm                       = make_single_gpu_rm(std::size_t{64} << 20);
+  auto* host_mr                 = first_host_mr(*rm);
   std::size_t const block_bytes = host_mr->get_block_size();
   std::size_t const obj_bytes   = 6 * block_bytes;
   range_fault_policy fault{};
@@ -460,30 +649,9 @@ TEST_CASE("kvikio_rest_ioctx GPU staging lifecycle, fs_cache, contention warning
   auto const free_before = host_mr->get_available_memory();
 
   // 1. Lazy staging borrow + exact planned_host_staging_bytes + staging contention warning.
-  struct captured_logs {
-    std::mutex mtx;
-    std::vector<std::string> warnings;
-  };
-  auto logs       = std::make_shared<captured_logs>();
-  auto prev_level = cucascade::log::get_min_level();
-  cucascade::log::set_sink(
-    cucascade::log::make_sink([logs](cucascade::log::record const& rec) {
-      if (rec.lvl >= cucascade::log::level::warn) {
-        std::lock_guard lock(logs->mtx);
-        logs->warnings.emplace_back(rec.message);
-      }
-    }),
-    cucascade::log::level::warn);
-  struct log_guard {
-    cucascade::log::level prev;
-    ~log_guard()
-    {
-      cucascade::log::clear_sink();
-      cucascade::log::set_min_level(prev);
-    }
-  } reset_log{prev_level};
-
+  auto logs = std::make_shared<cucascade::test::recording_sink>();
   {
+    cucascade::test::scoped_sink const capture{logs, cucascade::log::level::warn};
     auto cfg                 = make_fast_rest_config();
     cfg.staging_budget_bytes = block_bytes;  // deliberately tiny: 1 block per reactor to force wait
     cfg.min_segment_bytes    = block_bytes;
@@ -491,20 +659,41 @@ TEST_CASE("kvikio_rest_ioctx GPU staging lifecycle, fs_cache, contention warning
     cfg.max_connections      = 8;
     auto os                  = make_os_config(server.endpoint());
 
-    std::size_t const planned =
-      kvikio_rest_ioctx::planned_host_staging_bytes(1, cfg, host_mr);
+    auto tiny                 = cfg;
+    tiny.staging_budget_bytes = block_bytes - 1;
+    CHECK_THROWS_AS(kvikio_rest_ioctx::planned_host_staging_bytes(1, tiny, host_mr),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(kvikio_rest_ioctx::create(1, tiny, os, host_mr), std::invalid_argument);
+    std::size_t const planned = kvikio_rest_ioctx::planned_host_staging_bytes(1, cfg, host_mr);
     REQUIRE(planned == block_bytes);
 
+    unsigned returns           = 0;
+    std::size_t free_on_return = 0;
     auto ctx = kvikio_rest_ioctx::create(1, cfg, os, host_mr, &rm->get_lifetime_domain());
+    kvikio_rest_ioctx::on_staging_release(*ctx, [&]() noexcept {
+      ++returns;
+      free_on_return = host_mr->get_available_memory();
+    });
+    CHECK_THROWS_AS(kvikio_rest_ioctx::on_staging_release(*ctx, []() noexcept {}),
+                    std::logic_error);
     ctx->set_attribution_role(io_attribution_role::scan_kvikio);
     CHECK(ctx->host_staging_bytes() == 0);
     CHECK(host_mr->get_available_memory() == free_before);
 
+    {
+      auto pressure = host_mr->allocate_multiple_blocks(free_before);
+      REQUIRE(pressure);
+      CHECK_THROWS_AS(ctx->start(), std::bad_alloc);
+      CHECK(returns == 0);
+    }
     ctx->start();
+    CHECK(returns == 0);
+    CHECK_THROWS_AS(kvikio_rest_ioctx::on_staging_release(*ctx, []() noexcept {}),
+                    std::logic_error);
     CHECK(ctx->host_staging_bytes() == planned);
     CHECK(host_mr->get_available_memory() == free_before - planned);
 
-    auto obj = ctx->open_io_object("s3://bucket/gpu.parquet");
+    auto obj    = ctx->open_io_object("s3://bucket/gpu.parquet");
     void* d_buf = nullptr;
     REQUIRE(cudaMalloc(&d_buf, obj_bytes) == cudaSuccess);
     struct cuda_free_guard {
@@ -535,16 +724,38 @@ TEST_CASE("kvikio_rest_ioctx GPU staging lifecycle, fs_cache, contention warning
     REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
 
     std::vector<std::uint8_t> host_verify(obj_bytes, 0);
-    REQUIRE(cudaMemcpy(host_verify.data(), d_buf, obj_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+    REQUIRE(cudaMemcpy(host_verify.data(), d_buf, obj_bytes, cudaMemcpyDeviceToHost) ==
+            cudaSuccess);
     CHECK(holds_bytes(host_verify.data(), 0, obj_bytes));
+    CHECK_FALSE(holds_bytes(host_verify.data(), block_bytes, block_bytes));
 
     auto const delta = ctx->attribution_snapshot() - before_attr;
     CHECK(delta.demand_device_bytes == obj_bytes);
     CHECK(delta.scan_backend_bytes() == obj_bytes);
 
-    auto const st = ctx->stats();
-    CHECK(st.h2d_copies >= 6);
+    // Completion can wake us before the reactor publishes its latest counters.
+    auto const deadline = std::chrono::steady_clock::now() + 5s;
+    auto st             = ctx->stats();
+    while (st.h2d_copies < 6 && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+      st = ctx->stats();
+    }
+    REQUIRE(st.h2d_copies == 6);
     CHECK(st.staging_waits > 0);
+
+    // The GET may complete before CUDA validates the dual-target host buffer.
+    REQUIRE(cudaMemset(d_buf, 0xCC, block_bytes) == cudaSuccess);
+    std::vector<cucascade::io::prepared_io_slice> dual;
+    dual.emplace_back(cucascade::io::range{0, block_bytes},
+                      cucascade::io::host_buffer{host_verify.data()},
+                      cucascade::io::device_buffer{
+                        static_cast<std::uint8_t*>(d_buf), ::cuda::stream_ref{stream}, 0});
+    CHECK_THROWS_AS(ctx->mixed_readv_async_io(*obj, std::move(dual)).get(), std::invalid_argument);
+    CHECK(ctx->stats().h2d_copies == st.h2d_copies);
+    REQUIRE(cudaMemcpy(host_verify.data(), d_buf, block_bytes, cudaMemcpyDeviceToHost) ==
+            cudaSuccess);
+    CHECK(std::all_of(
+      host_verify.begin(), host_verify.begin() + block_bytes, [](auto b) { return b == 0xCC; }));
 
     // Multi-slice device_readv_async_io also works cleanly on the same context.
     std::vector<slice> dev_slices{
@@ -560,6 +771,10 @@ TEST_CASE("kvikio_rest_ioctx GPU staging lifecycle, fs_cache, contention warning
     CHECK(holds_bytes(host_verify.data() + block_bytes / 2, block_bytes, block_bytes / 2));
 
     ctx->shutdown();
+    obj.reset();
+    ctx.reset();
+    CHECK(returns == 1);
+    CHECK(free_on_return == free_before);
   }
 
   // Every borrowed staging block must be returned when kvikio_rest_ioctx is destroyed.
@@ -567,12 +782,11 @@ TEST_CASE("kvikio_rest_ioctx GPU staging lifecycle, fs_cache, contention warning
 
   // Verify the staging contention warning fired once with actionable guidance.
   {
-    std::lock_guard lock(logs->mtx);
-    auto const count =
-      std::count_if(logs->warnings.begin(), logs->warnings.end(), [](std::string const& m) {
-        return m.find("staging_budget_bytes") != std::string::npos &&
-               m.find("staging wait") != std::string::npos;
-      });
+    auto const warnings = logs->messages();
+    auto const count    = std::count_if(warnings.begin(), warnings.end(), [](std::string const& m) {
+      return m.find("staging_budget_bytes") != std::string::npos &&
+             m.find("staging wait") != std::string::npos;
+    });
     CHECK(count == 1);
   }
 
@@ -590,7 +804,8 @@ TEST_CASE("kvikio_rest_ioctx GPU staging lifecycle, fs_cache, contention warning
     auto ctx = reg.make_ioctx(io_context_type::restful);
     REQUIRE(ctx != nullptr);
     CHECK(ctx->attribution_role() == io_attribution_role::scan_kvikio);
-    CHECK(dynamic_cast<kvikio_rest_ioctx*>(ctx.get()) != nullptr);
+    auto* transport = dynamic_cast<kvikio_rest_ioctx*>(ctx.get());
+    REQUIRE(transport != nullptr);
 
     ctx->start();
     cucascade::io::cache::config cache_cfg{};
@@ -619,18 +834,30 @@ TEST_CASE("kvikio_rest_ioctx GPU staging lifecycle, fs_cache, contention warning
       }
     } s_guard{stream};
 
-    auto obj1      = ctx->open_io_object("s3://bucket/cached.parquet");
-    auto admission = std::make_shared<cucascade::io::column_admission>(
-      cucascade::io::column_admission_config{
+    auto obj1 = ctx->open_io_object("s3://bucket/cached.parquet");
+    auto admission =
+      std::make_shared<cucascade::io::column_admission>(cucascade::io::column_admission_config{
         .budget_bytes = 4 * block_bytes, .chunk_bytes = block_bytes, .min_chunk_bytes = 1});
 
     auto const gets_before = server.get_count();
     {
       cucascade::io::advising_reader reader{ctx, obj1, admission};
-      REQUIRE(reader
-                .device_read_async(
-                  0, block_bytes, static_cast<std::uint8_t*>(d_cache), ::cuda::stream_ref{stream})
-                .get() == block_bytes);
+      cucascade::test::stream_gate gate{stream};
+      gate.arm();
+      REQUIRE(gate.wait_entered(5s));
+      gate.release_after(10s);
+      auto fill = reader.device_read_async(
+        0, block_bytes, static_cast<std::uint8_t*>(d_cache), ::cuda::stream_ref{stream});
+      auto const deadline = std::chrono::steady_clock::now() + 5s;
+      while (transport->stats().get_bytes < block_bytes &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+      }
+      CHECK(transport->stats().get_bytes == block_bytes);
+      CHECK(transport->stats().h2d_copies == 0);
+      CHECK(ctx->cache()->reclaim(cucascade::io::cache::reclaim_mode::forced) == 0);
+      gate.release();
+      REQUIRE(fill.get() == block_bytes);
       REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
     }
     std::vector<std::uint8_t> first(block_bytes, 0);
@@ -652,11 +879,35 @@ TEST_CASE("kvikio_rest_ioctx GPU staging lifecycle, fs_cache, contention warning
     CHECK(server.get_count() == gets_after_fill);
     CHECK(ctx->attribution_snapshot().cache_hit_bytes == block_bytes);
 
-    ctx->shutdown_cache();
-    ctx->shutdown();
+    auto const idle_deadline = std::chrono::steady_clock::now() + 5s;
+    while (ctx.use_count() != 1 && std::chrono::steady_clock::now() < idle_deadline) {
+      std::this_thread::yield();
+    }
+    REQUIRE(ctx.use_count() == 1);
+    // A cached device read can outlive the datasource. The last routing reference
+    // must not look idle to an opener whose next action will unblock this stream.
+    cucascade::test::stream_gate gate{stream};
+    gate.arm();
+    REQUIRE(gate.wait_entered(5s));
+    gate.release_after(5s);
+    auto hit = ctx->device_read_async(
+      *obj2, 0, block_bytes, static_cast<std::uint8_t*>(d_cache), ::cuda::stream_ref{stream});
+    std::weak_ptr<cucascade::io::ioctx> active{ctx};
+    CHECK(ctx.use_count() > 1);
+    ctx.reset();
+    CHECK_FALSE(active.expired());
+    gate.release();
+    REQUIRE(std::move(hit).get() == block_bytes);
+    REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+    CHECK(server.get_count() == gets_after_fill);
+    auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!active.expired() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    CHECK(active.expired());
   }
 
-  // 3. Native provider wiring keeps scan_native role.
+  // 3. Native provider wiring keeps scan_native role and reports 0 planned staging bytes.
   {
     io_config io_cfg{};
     io_cfg.provider        = io_provider_type::native;
@@ -664,10 +915,129 @@ TEST_CASE("kvikio_rest_ioctx GPU staging lifecycle, fs_cache, contention warning
     io_cfg.rest            = make_fast_rest_config();
     io_cfg.object_store    = make_os_config(server.endpoint());
 
+    CHECK(cucascade::io::planned_rest_host_staging_bytes(io_cfg, *rm) == 0);
     io_context_registry reg{io_cfg, *rm};
     auto ctx = reg.make_ioctx(io_context_type::restful);
     REQUIRE(ctx != nullptr);
     CHECK(ctx->attribution_role() == io_attribution_role::scan_native);
     CHECK(dynamic_cast<kvikio_rest_ioctx*>(ctx.get()) == nullptr);
   }
+
+  // 4. Auto-sized (rest_n_reactors == 0) planned_rest_host_staging_bytes matches actual
+  //    host_staging_bytes() after start() for both pin_to_irq_cpus = true and false.
+  for (bool const pin_irq : {true, false}) {
+    io_config io_cfg{};
+    io_cfg.provider                  = io_provider_type::kvikio;
+    io_cfg.rest_n_reactors           = 0;
+    io_cfg.rest                      = make_fast_rest_config();
+    io_cfg.rest.staging_budget_bytes = block_bytes;
+    io_cfg.rest.pin_to_irq_cpus      = pin_irq;
+    io_cfg.object_store              = make_os_config(server.endpoint());
+
+    std::size_t const planned = cucascade::io::planned_rest_host_staging_bytes(io_cfg, *rm);
+    CHECK(planned > 0);
+    CHECK(planned == kvikio_rest_ioctx::planned_host_staging_bytes(0, io_cfg.rest, host_mr));
+    io_context_registry reg{io_cfg, *rm};
+    auto ctx = reg.make_ioctx(io_context_type::restful);
+    REQUIRE(ctx != nullptr);
+    ctx->start();
+    CHECK(ctx->host_staging_bytes() == planned);
+    ctx->shutdown();
+  }
+}
+
+TEST_CASE("KvikIO HTTP holds ready targets until the sibling GET settles", "[kvikio][rest][io]")
+{
+  if (cucascade::test::run_in_child("CUCASCADE_KVIKIO_TERMINAL_CHILD", 25s)) { return; }
+  auto control = std::make_shared<cucascade::test::range_response_control>();
+  scripted_response held;
+  held.body = cucascade::test::response_body_policy{.hold_after_bytes = 0, .control = control};
+  key_response_script responses;
+  responses.gets = {scripted_response{}, held};
+  loopback_range_server server{make_payload(16384), {}, {}, {{"batch", responses}}};
+  auto cfg              = make_fast_rest_config();
+  cfg.min_segment_bytes = cfg.max_segment_bytes = 4096;
+  cfg.max_connections                           = 1;
+  cfg.stall_time_s                              = 0;
+  cucascade::memory::lifetime_domain domain;
+  auto ctx = kvikio_rest_ioctx::create(1, cfg, make_os_config(server.endpoint()), nullptr, &domain);
+  ctx->start();
+  auto obj = ctx->open_io_object("s3://bucket/batch", 16384);
+  std::array<std::uint8_t, 8192> data{};
+  std::atomic<int> valid{0};
+  std::atomic<int> failed{0};
+  std::vector<cucascade::io::prepared_io_slice> slices;
+  for (std::size_t i = 0; i < 2; ++i) {
+    auto& piece       = slices.emplace_back(cucascade::io::range{i * 8192, 4096},
+                                      cucascade::io::host_buffer{data.data() + i * 4096});
+    piece.on_complete = std::make_shared<cucascade::io::prepared_io_completion>(
+      [&](auto, bool success) noexcept { ++(success ? valid : failed); });
+  }
+  auto future = ctx->mixed_readv_async_io(*obj, std::move(slices));
+  cucascade::test::response_release_guard release{control};
+  // Even a timeout must drain the job before the borrowed stack buffers and counters die.
+  auto const held_second           = control->wait_for_holds(1, 5s);
+  auto const bytes_before_shutdown = ctx->stats().get_bytes;
+  auto const early_valid           = valid.load();
+  auto const early_failed          = failed.load();
+  ctx->shutdown();
+  REQUIRE(held_second);
+  REQUIRE(bytes_before_shutdown == 4096);
+  CHECK(early_valid == 0);
+  CHECK(early_failed == 0);
+  CHECK_THROWS_AS(std::move(future).get(), std::system_error);
+  CHECK(valid.load() == 1);
+  CHECK(failed.load() == 1);
+}
+
+TEST_CASE("kvikio REST shutdown cancels a stalled cache fill before draining", "[kvikio][rest][io]")
+{
+  if (!has_cuda_gpu()) { CUCASCADE_SKIP_MISSING_HARDWARE("requires a CUDA device"); }
+  if (cucascade::test::run_in_child("CUCASCADE_KVIKIO_STALLED_FILL_CHILD", 25s)) { return; }
+  auto rm          = make_single_gpu_rm();
+  auto* mr         = first_host_mr(*rm);
+  auto const bytes = mr->get_block_size();
+  auto control     = std::make_shared<cucascade::test::range_response_control>();
+  range_fault_policy fault{};
+  fault.successful_head_etag = fault.successful_get_etag = R"("v1")";
+  scripted_response held;
+  held.body = cucascade::test::response_body_policy{.hold_after_bytes = 0, .control = control};
+  key_response_script responses;
+  responses.gets = {held};
+  loopback_range_server server{make_payload(bytes), fault, {}, {{"stalled", responses}}};
+  auto cfg                 = make_fast_rest_config();
+  cfg.stall_time_s         = 0;
+  cfg.staging_budget_bytes = bytes;
+  auto ctx                 = kvikio_rest_ioctx::create(
+    1, cfg, make_os_config(server.endpoint()), nullptr, mr->get_lifetime_domain());
+  ctx->start();
+  cucascade::io::cache::config cache_cfg{};
+  cache_cfg.mode = cucascade::io::cache::cache_mode::cucs;
+  cache_cfg.apply_mode();
+  ctx->initialize_cache(*rm, cache_cfg, nullptr);
+  REQUIRE(ctx->uses_fs_cache());
+  auto obj = ctx->open_io_object("s3://bucket/stalled");
+  auto admission =
+    std::make_shared<cucascade::io::column_admission>(cucascade::io::column_admission_config{
+      .budget_bytes = bytes, .chunk_bytes = bytes, .min_chunk_bytes = 1});
+  cucascade::io::advising_reader reader{ctx, obj, admission};
+  std::vector<std::uint8_t> dst(bytes);
+  {
+    auto ok = ctx->open_io_object("s3://bucket/ok");
+    cucascade::io::advising_reader cached{ctx, ok, admission};
+    REQUIRE(cached.host_read_async(0, bytes, dst.data()).get() == bytes);
+    CHECK(holds_bytes(dst.data(), 0, bytes));
+    auto const gets = server.get_count();
+    REQUIRE(cached.host_read_async(0, bytes, dst.data()).get() == bytes);
+    CHECK(server.get_count() == gets);
+    CHECK(ctx->host_staging_bytes() == 0);
+  }
+  auto const before = ctx->attribution_snapshot();
+  auto fill         = reader.host_read_async(0, bytes, dst.data());
+  cucascade::test::response_release_guard release{control};
+  REQUIRE(control->wait_for_holds(1, 5s));
+  ctx->shutdown();
+  CHECK_THROWS_AS(fill.get(), std::system_error);
+  CHECK(ctx->attribution_snapshot().canceled_count == 1);
+  CHECK((ctx->attribution_snapshot() - before).scan_backend_bytes() == 0);
 }

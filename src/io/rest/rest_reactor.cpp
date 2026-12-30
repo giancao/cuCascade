@@ -2159,16 +2159,26 @@ rest_reactor::~rest_reactor() { shutdown(); }
 void rest_reactor::start()
 {
   std::lock_guard lock(_enqueue_mutex);
-  if (_running || _stopped) { return; }
-  _running   = true;
-  _accepting = true;
+  if (_state == worker_state::failed) { throw std::runtime_error("REST reactor placement failed"); }
+  if (_state != worker_state::idle || _stopped) { return; }
+  bool const explicit_pin = _placement && !_config.cpus.empty();
+  _state                  = explicit_pin ? worker_state::placing : worker_state::running;
+  _accepting              = true;
   try {
     _worker = std::jthread([this](std::stop_token const& st) { worker_loop(st); },
                            _stop_source.get_token());
   } catch (...) {
-    _running   = false;
+    _state     = worker_state::idle;
     _accepting = false;
     throw;
+  }
+  if (explicit_pin) {
+    // The worker publishes its placement before taking _enqueue_mutex.
+    _state.wait(worker_state::placing, std::memory_order_acquire);
+    if (_state == worker_state::failed) {
+      _accepting = false;
+      throw std::runtime_error("cannot apply requested REST reactor CPU affinity");
+    }
   }
   if (!_tname.empty()) {
     std::ignore = cucascade::exec::thread_util::set_thread_name(_worker, _tname + "_worker");
@@ -2184,6 +2194,12 @@ void rest_reactor::worker_loop(std::stop_token const& stop_token)
     if (_placement != nullptr) {
       auto const placed =
         place_current_reactor_thread(_placement->plan, _pool_index, _config.raise_reactor_priority);
+      if (!_config.cpus.empty()) {
+        _state.store(placed.pinned ? worker_state::running : worker_state::failed,
+                     std::memory_order_release);
+        _state.notify_one();
+        if (!placed.pinned) { return; }
+      }
       _iowq_cpus = placed.iowq_cpus;
       if (_pool_index == 0) {
         CUCASCADE_LOG_INFO("{}",
@@ -2210,7 +2226,7 @@ void rest_reactor::worker_loop(std::stop_token const& stop_token)
   }
   std::lock_guard lock(_enqueue_mutex);
   _accepting = false;
-  _running   = false;
+  _state     = worker_state::idle;
   _stopped   = true;
 }
 

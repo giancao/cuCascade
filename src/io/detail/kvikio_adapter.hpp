@@ -175,7 +175,8 @@ class kvikio_io_object final : public io_object {
     return io_object::identity();
   }
 
-  [[nodiscard]] bool host_read_is_local(std::size_t offset, std::size_t size) const noexcept override
+  [[nodiscard]] bool host_read_is_local(std::size_t offset,
+                                        std::size_t size) const noexcept override
   {
     return _handle.host_read_is_local(offset, size);
   }
@@ -210,8 +211,9 @@ class kvikio_io_object final : public io_object {
                                                        ioctx const* expected_owner,
                                                        char const* caller_tag);
 
-/// Complete any unsubmitted slice callbacks with `success = false`.
-void fail_unsubmitted_slices(std::vector<prepared_io_slice>& pending) noexcept;
+/// Prepare the failed result before invoking any rejection callbacks.
+[[nodiscard]] exec::semi_future<std::size_t> reject_mixed_readv(
+  std::vector<prepared_io_slice>& pending, std::exception_ptr error) noexcept;
 
 /// Shared synchronous host read through @p kx_ctx.
 /// Caller has already verified lifecycle state and obtained a live @p kx_ctx.

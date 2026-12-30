@@ -566,7 +566,9 @@ class rest_reactor {
 
   std::stop_source _stop_source;
   mutable std::mutex _enqueue_mutex;
-  bool _running{false};
+  // An explicit pin must be confirmed before the pool accepts work.
+  enum class worker_state : std::uint8_t { idle, placing, running, failed };
+  std::atomic<worker_state> _state{worker_state::idle};
   bool _accepting{false};
   bool _stopped{false};
 

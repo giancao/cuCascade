@@ -22,8 +22,10 @@
 
 #include <cucascade/error.hpp>
 #include <cucascade/io/cache/fs_cache.hpp>
+#include <cucascade/io/config.hpp>
 #include <cucascade/io/io_errors.hpp>
 #include <cucascade/io/rest/kvikio_rest_ioctx.hpp>
+#include <cucascade/io/rest/rest_ioctx.hpp>
 #include <cucascade/io/rest/rest_reactor.hpp>
 #include <cucascade/log/logging.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
@@ -59,9 +61,25 @@ namespace adapter = cucascade::io::detail::kvikio_adapter;
 
 namespace {
 
-constexpr char const* k_tag                         = "kvikio_rest_ioctx";
-constexpr std::uint64_t k_staging_warn_sample_mask  = 63U;  // check every 64 pure-device batches
-constexpr std::uint64_t k_staging_warn_live_waits   = 8U;   // warn mid-run on sustained waits
+constexpr char const* k_tag                        = "kvikio_rest_ioctx";
+constexpr std::uint64_t k_staging_warn_sample_mask = 63U;  // check every 64 pure-device batches
+constexpr std::uint64_t k_staging_warn_live_waits  = 8U;   // warn mid-run on sustained waits
+
+// A callback may request shutdown before throwing. Preserve its own exception
+// through the transport's cancellation sweep, even if it looks like a close error.
+template <typename Callback, typename Arg>
+decltype(auto) invoke_control_callback(std::exception_ptr& first,
+                                       Callback const& callback,
+                                       Arg&& arg)
+{
+  io::detail::defer_destroy_scope const guard;
+  try {
+    return callback(std::forward<Arg>(arg));
+  } catch (...) {
+    if (!first) { first = std::current_exception(); }
+    throw;
+  }
+}
 
 [[nodiscard]] bool has_ascii_prefix_ci(std::string_view value, std::string_view prefix) noexcept
 {
@@ -121,11 +139,10 @@ constexpr std::uint64_t k_staging_warn_live_waits   = 8U;   // warn mid-run on s
   return kx::HttpWaitMode::EPOLL;
 }
 
-[[nodiscard]] kx::HttpTlsOptions to_kvikio_tls(config const& cfg,
-                                               object_store_config const& os)
+[[nodiscard]] kx::HttpTlsOptions to_kvikio_tls(config const& cfg, object_store_config const& os)
 {
   tls::config eff = cfg.effective_tls();
-  if (!os.ca_bundle_path.empty() && eff.ca_file.empty()) { eff.ca_file = os.ca_bundle_path; }
+  if (!os.ca_bundle_path.empty()) { eff.ca_file = os.ca_bundle_path; }
   if (!os.tls_verify) { eff.verify = false; }
 
   kx::HttpTlsOptions out{};
@@ -193,65 +210,64 @@ constexpr std::uint64_t k_staging_warn_live_waits   = 8U;   // warn mid-run on s
   std::shared_ptr<kx::RequestAuthorizer> authorizer)
 {
   kx::HttpOptions out{};
-  out.max_connections           = cfg.max_connections;
-  out.queue_depth               = cfg.queue_depth;
-  out.receive_buffer_bytes      = cfg.receive_buffer_bytes;
-  out.max_recv_iovecs           = cfg.max_recv_iovecs;
-  out.recv_waitall              = cfg.recv_waitall;
-  out.conn_max_age              = cfg.conn_max_age;
-  out.upkeep_http1              = cfg.upkeep_http1;
-  out.upkeep_interval           = cfg.upkeep_interval;
-  out.connect_timeout           = cfg.connect_timeout;
-  out.request_timeout_s         = cfg.request_timeout_s;
-  out.stall_speed_limit_bytes   = cfg.stall_speed_limit_bytes;
-  out.stall_time_s              = cfg.stall_time_s;
-  out.keepalive_idle_s          = cfg.keepalive_idle_s;
-  out.keepalive_interval_s      = cfg.keepalive_interval_s;
-  out.keepalive_count           = cfg.keepalive_count;
-  out.so_rcvbuf                 = cfg.so_rcvbuf;
-  out.so_sndbuf                 = cfg.so_sndbuf;
-  out.busy_poll_us              = cfg.busy_poll_us;
-  out.tcp_user_timeout_ms       = cfg.tcp_user_timeout_ms;
-  out.min_mtu                   = cfg.min_mtu;
-  out.mtu_reject_max_attempts   = cfg.mtu_reject_max_attempts;
-  out.close_with_rst            = cfg.close_with_rst;
-  out.wait_mode                 = to_kvikio_wait_mode(cfg.wait_mode);
-  out.sqpoll                    = cfg.sqpoll;
-  out.single_issuer             = cfg.single_issuer;
-  out.defer_taskrun             = cfg.defer_taskrun;
-  out.register_ring_fd          = cfg.register_ring_fd;
-  out.iowq_max_unbound          = cfg.iowq_max_unbound;
-  out.iowq_max_bound            = cfg.iowq_max_bound;
-  out.min_segment_bytes         = cfg.min_segment_bytes;
-  out.max_segment_bytes         = cfg.max_segment_bytes;
-  out.fan_out                   = cfg.fan_out;
-  out.copy_poll_interval        = cfg.copy_poll_interval;
-  out.hold_slot_during_copy     = cfg.hold_slot_during_copy;
-  out.max_retry_attempts        = cfg.max_retry_attempts;
-  out.max_auth_retry_attempts   = cfg.max_auth_retry_attempts;
-  out.retry_backoff_base        = cfg.retry_backoff_base;
-  out.retry_jitter              = cfg.retry_jitter;
-  out.honor_retry_after         = cfg.honor_retry_after;
-  out.num_reactors              = n_reactors;
-  out.interface                 = cfg.interface;
-  out.pin_to_irq_cpus           = cfg.pin_to_irq_cpus;
-  out.raise_reactor_priority    = cfg.raise_reactor_priority;
-  out.dns_ttl                   = cfg.dns_ttl;
-  out.dns_accumulate            = cfg.dns_accumulate;
-  out.dns_max_addresses         = cfg.dns_max_addresses;
-  out.tls                       = to_kvikio_tls(cfg, os);
-  out.authorizer                = std::move(authorizer);
-  out.footer_probe_bytes        = cfg.footer_probe_bytes;
-  out.list_max_matches          = cfg.list_max_matches;
-  out.list_max_scanned          = cfg.list_max_scanned;
-  out.footer_resolve_max_inflight =
-    (cfg.footer_resolve_max_inflight == config::footer_resolve_auto)
-      ? kx::HttpOptions::footer_resolve_auto
-      : cfg.footer_resolve_max_inflight;
-  out.footer_resolve_stash_budget =
-    (cfg.footer_resolve_stash_budget == config::footer_resolve_auto)
-      ? kx::HttpOptions::footer_resolve_auto
-      : cfg.footer_resolve_stash_budget;
+  out.max_connections             = cfg.max_connections;
+  out.queue_depth                 = cfg.queue_depth;
+  out.receive_buffer_bytes        = cfg.receive_buffer_bytes;
+  out.max_recv_iovecs             = cfg.max_recv_iovecs;
+  out.recv_waitall                = cfg.recv_waitall;
+  out.conn_max_age                = cfg.conn_max_age;
+  out.upkeep_http1                = cfg.upkeep_http1;
+  out.upkeep_interval             = cfg.upkeep_interval;
+  out.connect_timeout             = cfg.connect_timeout;
+  out.request_timeout_s           = cfg.request_timeout_s;
+  out.stall_speed_limit_bytes     = cfg.stall_speed_limit_bytes;
+  out.stall_time_s                = cfg.stall_time_s;
+  out.keepalive_idle_s            = cfg.keepalive_idle_s;
+  out.keepalive_interval_s        = cfg.keepalive_interval_s;
+  out.keepalive_count             = cfg.keepalive_count;
+  out.so_rcvbuf                   = cfg.so_rcvbuf;
+  out.so_sndbuf                   = cfg.so_sndbuf;
+  out.busy_poll_us                = cfg.busy_poll_us;
+  out.tcp_user_timeout_ms         = cfg.tcp_user_timeout_ms;
+  out.min_mtu                     = cfg.min_mtu;
+  out.mtu_reject_max_attempts     = cfg.mtu_reject_max_attempts;
+  out.close_with_rst              = cfg.close_with_rst;
+  out.wait_mode                   = to_kvikio_wait_mode(cfg.wait_mode);
+  out.sqpoll                      = cfg.sqpoll;
+  out.single_issuer               = cfg.single_issuer;
+  out.defer_taskrun               = cfg.defer_taskrun;
+  out.register_ring_fd            = cfg.register_ring_fd;
+  out.iowq_max_unbound            = cfg.iowq_max_unbound;
+  out.iowq_max_bound              = cfg.iowq_max_bound;
+  out.min_segment_bytes           = cfg.min_segment_bytes;
+  out.max_segment_bytes           = cfg.max_segment_bytes;
+  out.fan_out                     = cfg.fan_out;
+  out.copy_poll_interval          = cfg.copy_poll_interval;
+  out.hold_slot_during_copy       = cfg.hold_slot_during_copy;
+  out.max_retry_attempts          = cfg.max_retry_attempts;
+  out.max_auth_retry_attempts     = cfg.max_auth_retry_attempts;
+  out.retry_backoff_base          = cfg.retry_backoff_base;
+  out.retry_jitter                = cfg.retry_jitter;
+  out.honor_retry_after           = cfg.honor_retry_after;
+  out.num_reactors                = n_reactors;
+  out.cpus                        = cfg.cpus;
+  out.interface                   = cfg.interface;
+  out.pin_to_irq_cpus             = cfg.pin_to_irq_cpus;
+  out.raise_reactor_priority      = cfg.raise_reactor_priority;
+  out.dns_ttl                     = cfg.dns_ttl;
+  out.dns_accumulate              = cfg.dns_accumulate;
+  out.dns_max_addresses           = cfg.dns_max_addresses;
+  out.tls                         = to_kvikio_tls(cfg, os);
+  out.authorizer                  = std::move(authorizer);
+  out.footer_probe_bytes          = cfg.footer_probe_bytes;
+  out.list_max_matches            = cfg.list_max_matches;
+  out.list_max_scanned            = cfg.list_max_scanned;
+  out.footer_resolve_max_inflight = (cfg.footer_resolve_max_inflight == config::footer_resolve_auto)
+                                      ? kx::HttpOptions::footer_resolve_auto
+                                      : cfg.footer_resolve_max_inflight;
+  out.footer_resolve_stash_budget = (cfg.footer_resolve_stash_budget == config::footer_resolve_auto)
+                                      ? kx::HttpOptions::footer_resolve_auto
+                                      : cfg.footer_resolve_stash_budget;
   return out;
 }
 
@@ -274,8 +290,11 @@ struct staging_plan {
       "kvikio_rest_ioctx: host memory resource block size must be a non-zero multiple of 4 KiB");
   }
 
-  std::size_t const blocks_per_reactor =
-    std::max<std::size_t>(std::size_t{1}, cfg.staging_budget_bytes / block_size);
+  if (cfg.staging_budget_bytes < block_size) {
+    throw std::invalid_argument(
+      "kvikio_rest_ioctx: staging_budget_bytes must cover at least one HOST block per reactor");
+  }
+  std::size_t const blocks_per_reactor = cfg.staging_budget_bytes / block_size;
 
   kx::IoContextOptions probe{};
   probe.transport    = kx::TransportPolicy::IO_URING;
@@ -284,10 +303,9 @@ struct staging_plan {
   probe.http->host_staging.block_bytes  = block_size;
   probe.http->host_staging.budget_bytes = blocks_per_reactor * block_size;
 
-  std::size_t const total_bytes = kx::IoContext::planned_host_staging_bytes(probe);
-  std::size_t const total_blocks = total_bytes / block_size;
-  std::size_t const effective_reactors =
-    (blocks_per_reactor != 0) ? (total_blocks / blocks_per_reactor) : 0;
+  std::size_t const total_bytes        = kx::IoContext::planned_host_staging_bytes(probe);
+  std::size_t const total_blocks       = total_bytes / block_size;
+  std::size_t const effective_reactors = total_blocks / blocks_per_reactor;
 
   return staging_plan{
     .effective_reactors = effective_reactors,
@@ -359,21 +377,41 @@ struct kvikio_footer_lease {
                                                  std::span<std::byte const> footer)
 {
   if (owner == nullptr || footer.empty()) { return nullptr; }
-  auto lease = std::make_shared<kvikio_footer_lease>(kvikio_footer_lease{
-    std::move(owner),
-    std::span<std::uint8_t const>{reinterpret_cast<std::uint8_t const*>(footer.data()),
-                                  footer.size()}});
+  auto lease = std::make_shared<kvikio_footer_lease>(
+    kvikio_footer_lease{std::move(owner),
+                        std::span<std::uint8_t const>{
+                          reinterpret_cast<std::uint8_t const*>(footer.data()), footer.size()}});
   auto const* view_ptr = &lease->view;
   return shared_byte_span(std::move(lease), view_ptr);
 }
 
+struct staging_owner : adapter::borrowed_staging_owner {
+  using adapter::borrowed_staging_owner::borrowed_staging_owner;
+  exec::invocable<void() noexcept> on_release;
+  ~staging_owner() noexcept
+  {
+    allocation.reset();
+    if (on_release) { on_release(); }
+  }
+};
+
 }  // namespace
 
 struct kvikio_rest_ioctx::impl {
+  exec::invocable<void() noexcept> on_release;
   adapter::submission_tracker tracker;
   std::shared_ptr<kx::RequestAuthorizer> authorizer;
   std::shared_ptr<kx::IoContext> ctx;
 };
+
+std::vector<int> planned_reactor_cpus(io_provider_type provider,
+                                      std::size_t n_reactors,
+                                      config const& cfg)
+{
+  if (provider == io_provider_type::native) { return planned_reactor_cpus(n_reactors, cfg); }
+  return kx::planned_http_reactor_cpus(
+    make_base_http_options(n_reactors, cfg, object_store_config{}, nullptr));
+}
 
 std::size_t kvikio_rest_ioctx::planned_host_staging_bytes(
   std::size_t n_reactors,
@@ -486,6 +524,21 @@ void kvikio_rest_ioctx::custom_delete(kvikio_rest_ioctx* ptr) noexcept
   delete ptr;
 }
 
+void kvikio_rest_ioctx::on_staging_release(ioctx& context,
+                                           exec::invocable<void() noexcept> observer)
+{
+  auto* self = dynamic_cast<kvikio_rest_ioctx*>(&context);
+  if (!self || !self->_host_mr || !observer) {
+    throw std::invalid_argument(
+      "staging release requires a staged KvikIO REST context and observer");
+  }
+  std::unique_lock lock(self->_lifecycle_mtx);
+  if (self->_state != lifecycle_state::constructed || self->_impl->on_release) {
+    throw std::logic_error("register the staging release observer once before start");
+  }
+  self->_impl->on_release = std::move(observer);
+}
+
 void kvikio_rest_ioctx::start()
 {
   std::unique_lock<std::shared_mutex> lock(_lifecycle_mtx);
@@ -497,8 +550,9 @@ void kvikio_rest_ioctx::start()
   kx::IoContextOptions opts{};
   opts.transport    = kx::TransportPolicy::IO_URING;
   opts.enable_local = false;
-  opts.http         = make_base_http_options(_n_reactors, _config, _object_store, _impl->authorizer);
+  opts.http = make_base_http_options(_n_reactors, _config, _object_store, _impl->authorizer);
 
+  std::shared_ptr<staging_owner> owner;
   std::size_t planned_bytes      = 0;
   std::size_t effective_reactors = _n_reactors;
   if (_host_mr != nullptr) {
@@ -523,14 +577,14 @@ void kvikio_rest_ioctx::start()
       block_ptrs.push_back(static_cast<void*>(span_blocks[i]));
     }
 
-    auto owner = std::make_shared<adapter::borrowed_staging_owner>(std::move(alloc), _lifetime_domain);
+    owner = std::make_shared<staging_owner>(std::move(alloc), _lifetime_domain);
 
     kx::HostStagingOptions staging{};
-    staging.budget_bytes     = 0;
-    staging.block_bytes      = _staging_block_size;
-    staging.blocks           = std::move(block_ptrs);
-    staging.blocks_owner     = std::move(owner);
-    opts.http->host_staging  = std::move(staging);
+    staging.budget_bytes    = 0;
+    staging.block_bytes     = _staging_block_size;
+    staging.blocks          = std::move(block_ptrs);
+    staging.blocks_owner    = owner;
+    opts.http->host_staging = std::move(staging);
     // Lock in the resolved reactor count when n_reactors == 0 so KvikIO's
     // HostStagingPool::from_external sees the exact block count planned above.
     if (_n_reactors == 0 && effective_reactors > 0) {
@@ -555,35 +609,37 @@ void kvikio_rest_ioctx::start()
   if (_host_mr != nullptr) {
     std::size_t const actual = ctx->host_staging_bytes();
     if (actual != planned_bytes) {
-      throw std::runtime_error("kvikio_rest_ioctx: host_staging_bytes mismatch (planned=" +
-                               std::to_string(planned_bytes) +
-                               ", actual=" + std::to_string(actual) + ")");
+      throw std::runtime_error(
+        "kvikio_rest_ioctx: host_staging_bytes mismatch (planned=" + std::to_string(planned_bytes) +
+        ", actual=" + std::to_string(actual) + ")");
     }
   }
 
+  // Failed starts roll back their provisional charge at the caller. Only a successfully
+  // started pool consumes the registration, so the same wrapper can be retried.
+  if (owner) { owner->on_release = std::move(_impl->on_release); }
   _impl->ctx = std::move(ctx);
   _effective_reactors.store(effective_reactors, std::memory_order_release);
   _state = lifecycle_state::running;
 }
 
-void kvikio_rest_ioctx::check_staging_contention(bool is_shutdown) const noexcept
+namespace {
+
+void maybe_warn_staging_contention(kx::IoContext const& ctx,
+                                   config const& cfg,
+                                   std::atomic<std::size_t> const& effective_reactors,
+                                   std::atomic<bool>& warned,
+                                   bool is_shutdown) noexcept
 {
-  if (_host_mr == nullptr || _staging_wait_warned.load(std::memory_order_relaxed)) { return; }
+  if (warned.load(std::memory_order_relaxed)) { return; }
 
-  std::shared_ptr<kx::IoContext> ctx;
-  {
-    std::shared_lock<std::shared_mutex> lock(_lifecycle_mtx);
-    if (_impl != nullptr) { ctx = _impl->ctx; }
-  }
-  if (ctx == nullptr) { return; }
-
-  auto const st             = ctx->http_stats();
+  auto const st             = ctx.http_stats();
   std::uint64_t const floor = is_shutdown ? 1U : k_staging_warn_live_waits;
   if (st.staging_waits < floor) { return; }
-  if (_staging_wait_warned.exchange(true, std::memory_order_acq_rel)) { return; }
+  if (warned.exchange(true, std::memory_order_acq_rel)) { return; }
 
-  std::size_t const held_bytes = ctx->host_staging_bytes();
-  std::size_t const reactors   = _effective_reactors.load(std::memory_order_acquire);
+  std::size_t const held_bytes = ctx.host_staging_bytes();
+  std::size_t const reactors   = effective_reactors.load(std::memory_order_acquire);
   CUCASCADE_LOG_WARN(
     "kvikio_rest_ioctx: pure-device HTTP reads experienced {} staging wait(s) across {} H2D "
     "copies ({} GETs; held pinned staging = {} bytes / {} MiB across {} reactor(s), "
@@ -595,9 +651,11 @@ void kvikio_rest_ioctx::check_staging_contention(bool is_shutdown) const noexcep
     held_bytes,
     held_bytes >> 20,
     reactors,
-    _config.staging_budget_bytes,
-    _config.staging_budget_bytes >> 20);
+    cfg.staging_budget_bytes,
+    cfg.staging_budget_bytes >> 20);
 }
+
+}  // namespace
 
 void kvikio_rest_ioctx::shutdown() noexcept
 {
@@ -625,15 +683,20 @@ void kvikio_rest_ioctx::shutdown() noexcept
     }
     return;
   }
-  if (!_lifetime_domain->on_reaper_thread() && cache()) { cache()->drain_inflight_io(); }
   _impl->tracker.wait_idle();
-  check_staging_contention(/*is_shutdown=*/true);
   try {
     std::ignore = stdexec::sync_wait(ctx->close());
   } catch (std::exception const& e) {
     CUCASCADE_LOG_WARN("kvikio_rest_ioctx: shutdown close failed: {}", e.what());
   } catch (...) {
     CUCASCADE_LOG_WARN("kvikio_rest_ioctx: shutdown close failed: unknown error");
+  }
+  // A cache fill can be waiting indefinitely on a stalled GET. Cancel transport work
+  // before joining cache slots, including device hits that bypass the transport.
+  if (!_lifetime_domain->on_reaper_thread() && cache()) { cache()->drain_inflight_io(); }
+  if (_host_mr != nullptr) {
+    maybe_warn_staging_contention(
+      *ctx, _config, _effective_reactors, _staging_wait_warned, /*is_shutdown=*/true);
   }
 }
 
@@ -705,12 +768,15 @@ void kvikio_rest_ioctx::list_objects_paged(
   if (!sink) {
     throw std::invalid_argument("kvikio_rest_ioctx: list_objects_paged requires non-empty sink");
   }
+  // Keep the wrapper alive until KvikIO releases the control-plane submission gate.
+  auto keepalive = shared_from_this();
+  std::exception_ptr callback_error;
   try {
     ctx->list_objects_paged(
       bucket,
       prefix,
       page_size,
-      [&sink](kx::ListObjectsV2Page const& src) -> bool {
+      [&sink, &callback_error](kx::ListObjectsV2Page const& src) -> bool {
         s3::list_objects_v2_page page{};
         page.entries.reserve(src.entries.size());
         for (auto const& e : src.entries) {
@@ -718,10 +784,11 @@ void kvikio_rest_ioctx::list_objects_paged(
         }
         page.is_truncated            = src.is_truncated;
         page.next_continuation_token = src.next_continuation_token;
-        return sink(page);
+        return invoke_control_callback(callback_error, sink, page);
       },
       max_scanned);
   } catch (...) {
+    if (callback_error) { std::rethrow_exception(callback_error); }
     std::rethrow_exception(adapter::translate_exception(
       std::current_exception(), _closed.load(std::memory_order_acquire), k_tag));
   }
@@ -783,26 +850,36 @@ void kvikio_rest_ioctx::resolve_footer_objects(
     throw std::invalid_argument(
       "kvikio_rest_ioctx: resolve_footer_objects requires non-empty callback");
   }
+  // Keep the wrapper alive until KvikIO releases the control-plane submission gate.
+  auto keepalive = shared_from_this();
+  std::exception_ptr callback_error;
   try {
     ctx->resolve_footer_objects(
       paths,
-      [this, &on_result](kx::FooterResolveResult src) {
+      [this, &on_result, &callback_error](kx::FooterResolveResult src) {
         footer_resolve_result out{};
         out.index = src.index;
-        out.path  = src.path;
+        out.path  = std::move(src.path);
         if (src.error != nullptr) {
           out.error = adapter::translate_exception(
             std::move(src.error), _closed.load(std::memory_order_acquire), k_tag);
         } else {
-          out.object = std::make_shared<adapter::kvikio_io_object>(
-            src.path, std::move(src.object), this, /*is_remote=*/true);
-          out.footer    = wrap_footer_lease(std::move(src.owner), src.footer);
-          out.window_lo = (out.footer != nullptr) ? src.window_lo : 0;
+          try {
+            auto object = std::make_shared<adapter::kvikio_io_object>(
+              out.path, std::move(src.object), this, /*is_remote=*/true);
+            out.footer    = wrap_footer_lease(std::move(src.owner), src.footer);
+            out.window_lo = (out.footer != nullptr) ? src.window_lo : 0;
+            out.object    = std::move(object);
+          } catch (...) {
+            // Bridge failures belong to this index. Only a user exception cancels siblings.
+            out.error = std::current_exception();
+          }
         }
-        on_result(std::move(out));
+        invoke_control_callback(callback_error, on_result, std::move(out));
       },
       std::move(stop));
   } catch (...) {
+    if (callback_error) { std::rethrow_exception(callback_error); }
     std::rethrow_exception(adapter::translate_exception(
       std::current_exception(), _closed.load(std::memory_order_acquire), k_tag));
   }
@@ -962,8 +1039,7 @@ exec::semi_future<std::size_t> kvikio_rest_ioctx::mixed_readv_async_io(
   } catch (...) {
     auto err = std::current_exception();
     io_attribution_commit{attribution_ledger(), attribution_role()}.commit_failure(err);
-    adapter::fail_unsubmitted_slices(input_slices);
-    return exec::make_semi_future<std::size_t>(std::move(err));
+    return adapter::reject_mixed_readv(input_slices, std::move(err));
   }
 
   bool has_pure_device = false;
@@ -983,32 +1059,36 @@ exec::semi_future<std::size_t> kvikio_rest_ioctx::mixed_readv_async_io(
     if (_state == lifecycle_state::closed) {
       auto err = adapter::make_canceled_ptr("kvikio_rest_ioctx: context is shut down");
       io_attribution_commit{attribution_ledger(), attribution_role()}.commit_failure(err);
-      adapter::fail_unsubmitted_slices(input_slices);
-      return exec::make_semi_future<std::size_t>(std::move(err));
+      lock.unlock();  // A rejection callback may re-enter shutdown().
+      return adapter::reject_mixed_readv(input_slices, std::move(err));
     }
     if (_state == lifecycle_state::constructed || _impl == nullptr || _impl->ctx == nullptr) {
       auto err = std::make_exception_ptr(
         std::logic_error("kvikio_rest_ioctx: context must be started before reading"));
       io_attribution_commit{attribution_ledger(), attribution_role()}.commit_failure(err);
-      adapter::fail_unsubmitted_slices(input_slices);
-      return exec::make_semi_future<std::size_t>(std::move(err));
+      lock.unlock();  // A rejection callback may re-enter shutdown().
+      return adapter::reject_mixed_readv(input_slices, std::move(err));
     }
     _impl->tracker.submitting.fetch_add(1, std::memory_order_relaxed);
     submission.owner = &_impl->tracker;
     ctx              = _impl->ctx;
   }
 
-  if (has_pure_device &&
-      ((_pure_device_batches.fetch_add(1, std::memory_order_relaxed) + 1) &
-       k_staging_warn_sample_mask) == 0) {
-    check_staging_contention(/*is_shutdown=*/false);
+  if (has_pure_device && ((_pure_device_batches.fetch_add(1, std::memory_order_relaxed) + 1) &
+                          k_staging_warn_sample_mask) == 0) {
+    maybe_warn_staging_contention(
+      *ctx, _config, _effective_reactors, _staging_wait_warned, /*is_shutdown=*/false);
   }
 
+  // A host-only context may have an independently attached fs_cache. Its
+  // fragmented fills still have a block size even though there is no GPU staging.
+  auto const block_size =
+    _staging_block_size == 0 && cache() ? cache()->chunk_size() : _staging_block_size;
   return adapter::submit_mixed_readv(*this,
                                      std::move(ctx),
                                      std::move(submission),
                                      _closed,
-                                     _staging_block_size,
+                                     block_size,
                                      _host_mr != nullptr,
                                      obj,
                                      std::move(input_slices),

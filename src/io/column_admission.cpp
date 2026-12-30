@@ -17,6 +17,7 @@
  */
 
 #include <cucascade/io/column_admission.hpp>
+#include <cucascade/io/io_errors.hpp>
 #include <cucascade/log/logging.hpp>
 
 #include <algorithm>
@@ -549,7 +550,7 @@ admission_advice column_admission::advise(std::string const& path,
       "column_admission: kept the priority of chunks released in {} file(s) after a read of {} "
       "({}); they are evicted after the chunks admitted in their place",
       dropped.first,
-      path,
+      detail::diagnostic_path(path),
       dropped.second);
   }
 
@@ -666,7 +667,7 @@ void column_admission::settle(std::string const& path,
     CUCASCADE_LOG_WARN(
       "column_admission: kept the priority of chunks of {} released while a read of it was "
       "advised ({}); they are evicted after the chunks admitted in their place",
-      path,
+      detail::diagnostic_path(path),
       failure);
   }
 }

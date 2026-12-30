@@ -23,6 +23,7 @@
 #include <cucascade/io/byte_range.hpp>
 #include <cucascade/io/cache/fs_cache.hpp>
 #include <cucascade/io/details/std_future.hpp>
+#include <cucascade/io/io_errors.hpp>
 #include <cucascade/log/logging.hpp>
 
 #include <rmm/device_buffer.hpp>
@@ -211,9 +212,9 @@ void datasource::fadvise(std::span<const cudf::io::text::byte_range_info> ranges
   if (_prefetch_handle && _prefetch_handle.is_active()) {
     CUCASCADE_LOG_WARN(
       "datasource::fadvise: a cache_handle was already stored on "
-      "this datasource (path={}); cancelling the stale request.  Each scan "
+      "this datasource (path={}); keeping the active request.  Each scan "
       "should own a unique datasource.",
-      _io_object->object_path());
+      detail::diagnostic_path(_io_object->object_path()));
     return;
   }
 

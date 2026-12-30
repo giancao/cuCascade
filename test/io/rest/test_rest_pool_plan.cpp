@@ -19,10 +19,12 @@
 #include "utils/allocation_counter.hpp"
 
 #include <cucascade/exec/thread_util.hpp>
+#include <cucascade/io/config.hpp>
 #include <cucascade/io/rest/rest_ioctx.hpp>
 #include <cucascade/memory/net_topology.hpp>
 
 #include <catch2/catch_all.hpp>
+#include <sched.h>
 #include <sys/resource.h>
 
 #include <algorithm>
@@ -441,6 +443,40 @@ TEST_CASE("describe_rest_pool renders the startup line", "[rest_pool_plan]")
     describe_rest_pool(plan_rest_pool(0, true, std::nullopt, {}), std::nullopt, reactor_priority{});
   CHECK_THAT(fallback,
              Catch::Matchers::StartsWith("rest: 2 reactors (default), nic unknown pinned no"));
+}
+
+TEST_CASE("explicit REST CPU placement overrides IRQ selection", "[rest_pool_plan][kvikio]")
+{
+  using cucascade::io::io_provider_type;
+  auto const allowed = tu::get_current_thread_affinity();
+  REQUIRE_FALSE(allowed.empty());
+  config cfg;
+  cfg.pin_to_irq_cpus = false;
+  cfg.cpus            = {allowed.back(), allowed.front(), allowed.back()};
+  auto expected       = std::vector<int>{allowed.front()};
+  if (allowed.front() != allowed.back()) { expected.push_back(allowed.back()); }
+  for (auto provider : {io_provider_type::native, io_provider_type::kvikio}) {
+    if (provider == io_provider_type::kvikio && !cucascade::io::kvikio_available()) {
+      CHECK_THROWS_AS(planned_reactor_cpus(provider, 0, cfg), std::invalid_argument);
+      continue;
+    }
+    CHECK(planned_reactor_cpus(provider, 0, cfg) == expected);
+    CHECK(planned_reactor_cpus(provider, 1, cfg) == expected);
+    CHECK(planned_reactor_cpus(provider, 4, cfg) == expected);
+    auto invalid    = cfg;
+    invalid.fan_out = 3;
+    CHECK_THROWS_AS(planned_reactor_cpus(provider, 1, invalid), std::invalid_argument);
+    invalid = cfg;
+    invalid.cpus.push_back(CPU_SETSIZE);
+    CHECK_THROWS_AS(planned_reactor_cpus(provider, 0, invalid), std::invalid_argument);
+    if (allowed.size() > 1) {
+      auto narrow = std::vector<int>{allowed.front()};
+      tu::scoped_thread_affinity affinity(narrow);
+      CHECK(planned_reactor_cpus(provider, 4, cfg) == narrow);
+      invalid.cpus = {allowed.back()};
+      CHECK_THROWS_AS(planned_reactor_cpus(provider, 0, invalid), std::invalid_argument);
+    }
+  }
 }
 
 TEST_CASE("planned_reactor_cpus matches the pool's plan", "[rest_pool_plan]")

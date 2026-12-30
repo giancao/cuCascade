@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace cucascade::io::rest {
 
@@ -231,6 +232,10 @@ struct config {
   /// node's cores.  Pinning alone leaves the reactors' scheduling class and nice value as
   /// inherited; see @c raise_reactor_priority.
   bool pin_to_irq_cpus{true};
+  /// Optional Linux CPU mask shared by all HTTP workers. Overrides IRQ pinning even if
+  /// pin_to_irq_cpus is false. The mask must overlap inherited affinity. Reactor count
+  /// and staging are independent of the number of CPUs supplied.
+  std::vector<int> cpus{};
   /// Opt-in: raise each pinned reactor thread to the highest priority the process may set,
   /// i.e. @c SCHED_FIFO (at the top priority @c CAP_SYS_NICE or @c RLIMIT_RTPRIO permits) or,
   /// failing that, the lowest nice value @c CAP_SYS_NICE or @c RLIMIT_NICE permits.  Unpinned

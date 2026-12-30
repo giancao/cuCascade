@@ -349,23 +349,9 @@ TEST_CASE("cached reads held on two per-thread streams do not keep a ready one w
   } blocked;
   std::array<std::promise<std::future<std::size_t>>, 2> submitted;
   std::array<std::thread, 2> held_threads;
-  for (std::size_t i = 0; i < held_threads.size(); ++i) {
-    held_threads[i] = std::thread{[&, i] {
-      // Hold THIS thread's per-thread stream, then read behind it.
-      REQUIRE(cudaLaunchHostFunc(
-                cudaStreamPerThread,
-                [](void* ptr) {
-                  auto& ready = static_cast<gate*>(ptr)->released;
-                  while (!ready.load()) {
-                    std::this_thread::sleep_for(1ms);
-                  }
-                },
-                &blocked) == cudaSuccess);
-      submitted[i].set_value(fixture.datasource->device_read_async(
-        0, read_size, static_cast<std::uint8_t*>(destinations[i].data()), per_thread));
-      std::ignore = cudaStreamSynchronize(cudaStreamPerThread);
-    }};
-  }
+  std::array<cudaError_t, 2> launch_status{};
+  // If a launch assertion fails, unblock the streams before the futures join.
+  std::future<std::size_t> held_a, held_b, ready;
   struct release_on_exit {
     gate& g;
     std::array<std::thread, 2>& threads;
@@ -378,10 +364,38 @@ TEST_CASE("cached reads held on two per-thread streams do not keep a ready one w
     }
   } release{blocked, held_threads};
 
-  auto held_a = launched(submitted[0].get_future().get());
-  auto held_b = launched(submitted[1].get_future().get());
+  for (std::size_t i = 0; i < held_threads.size(); ++i) {
+    held_threads[i] = std::thread{[&, i] {
+      // Hold THIS thread's per-thread stream, then read behind it.
+      launch_status[i] = cudaLaunchHostFunc(
+        cudaStreamPerThread,
+        [](void* ptr) {
+          auto& ready = static_cast<gate*>(ptr)->released;
+          while (!ready.load()) {
+            std::this_thread::sleep_for(1ms);
+          }
+        },
+        &blocked);
+      if (launch_status[i] != cudaSuccess) {
+        submitted[i].set_value({});
+        return;
+      }
+      submitted[i].set_value(fixture.datasource->device_read_async(
+        0, read_size, static_cast<std::uint8_t*>(destinations[i].data()), per_thread));
+      std::ignore = cudaStreamSynchronize(cudaStreamPerThread);
+    }};
+  }
+
+  // Each promise publishes its worker's status. Only the test thread may use Catch2.
+  auto take = [&](std::size_t i) {
+    auto read = submitted[i].get_future().get();
+    REQUIRE(launch_status[i] == cudaSuccess);
+    return launched(std::move(read));
+  };
+  held_a = take(0);
+  held_b = take(1);
   std::this_thread::sleep_for(100ms);  // both waiters are now on the held reads
-  auto ready = launched(fixture.datasource->device_read_async(
+  ready = launched(fixture.datasource->device_read_async(
     0, read_size, static_cast<std::uint8_t*>(destinations[2].data()), per_thread));
   REQUIRE(ready.wait_for(2s) == std::future_status::ready);
   CHECK(ready.get() == read_size);

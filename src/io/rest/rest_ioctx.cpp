@@ -19,7 +19,10 @@
 #include "io/rest/reactor_placement.hpp"
 #include "io/rest/shared_services.hpp"
 
+#include <cucascade/exec/thread_util.hpp>
+#include <cucascade/io/config.hpp>
 #include <cucascade/io/io_errors.hpp>
+#include <cucascade/io/rest/kvikio_rest_ioctx.hpp>
 #include <cucascade/io/rest/rest_ioctx.hpp>
 #include <cucascade/io/uri_parser.hpp>
 #include <cucascade/log/logging.hpp>
@@ -57,6 +60,12 @@ namespace {
 std::pair<std::optional<memory::nic_topology>, rest_pool_plan> discover_and_plan(
   std::size_t n_reactors, config const& cfg)
 {
+  // The default (2) is clamped to a one-reactor pool, as the hard-coded fan-out always was;
+  // an explicit value above the configured count is a configuration error.
+  if (n_reactors > 0 && cfg.fan_out > n_reactors && cfg.fan_out != config{}.fan_out) {
+    throw std::invalid_argument("rest_ioctx: rest.fan_out (" + std::to_string(cfg.fan_out) +
+                                ") exceeds rest_n_reactors (" + std::to_string(n_reactors) + ")");
+  }
   std::optional<memory::nic_topology> nic;
   try {
     if (auto const iface = memory::select_egress_interface(cfg.interface); iface.has_value()) {
@@ -65,7 +74,22 @@ std::pair<std::optional<memory::nic_topology>, rest_pool_plan> discover_and_plan
   } catch (...) {
     nic.reset();  // no NIC information: the default count, unpinned
   }
-  auto plan = plan_rest_pool(n_reactors, cfg.pin_to_irq_cpus, nic);
+  auto plan = plan_rest_pool(n_reactors, cfg.cpus.empty() && cfg.pin_to_irq_cpus, nic);
+  if (!cfg.cpus.empty()) {
+    cfg.validate();
+    auto const allowed = exec::thread_util::get_current_thread_affinity();
+    for (int cpu : cfg.cpus) {
+      if (std::ranges::find(allowed, cpu) != allowed.end() &&
+          std::ranges::find(plan.pin_cpus, cpu) == plan.pin_cpus.end()) {
+        plan.pin_cpus.push_back(cpu);
+      }
+    }
+    if (plan.pin_cpus.empty()) {
+      throw std::invalid_argument("rest.cpus have no overlap with inherited affinity");
+    }
+    plan.shared_mask = true;
+    plan.reason      = "caller-specified CPU mask";
+  }
   return {std::move(nic), std::move(plan)};
 }
 
@@ -76,12 +100,6 @@ std::shared_ptr<detail::pool_placement const> plan_pool(
   auto const& cfg = ctx->cfg();
   cfg.validate();
   auto [nic, plan] = discover_and_plan(n_reactors, cfg);
-  // The default (2) is clamped to a one-reactor pool, as the hard-coded fan-out always was;
-  // an explicit value above the configured count is a configuration error.
-  if (n_reactors > 0 && cfg.fan_out > n_reactors && cfg.fan_out != config{}.fan_out) {
-    throw std::invalid_argument("rest_ioctx: rest.fan_out (" + std::to_string(cfg.fan_out) +
-                                ") exceeds rest_n_reactors (" + std::to_string(n_reactors) + ")");
-  }
   // Reactor 0 logs the one startup line once its thread is placed (the priority is known then).
   return std::make_shared<detail::pool_placement const>(
     detail::pool_placement{std::move(plan), std::move(nic)});
@@ -101,6 +119,23 @@ std::vector<int> planned_reactor_cpus(std::size_t n_reactors, config const& cfg)
   cpus.erase(std::unique(cpus.begin(), cpus.end()), cpus.end());
   return cpus;
 }
+
+#ifndef CUCASCADE_ENABLE_KVIKIO
+void kvikio_rest_ioctx::on_staging_release(ioctx&, exec::invocable<void() noexcept>)
+{
+  throw std::invalid_argument("staging release observer: KvikIO is disabled");
+}
+
+std::vector<int> planned_reactor_cpus(io_provider_type provider,
+                                      std::size_t n_reactors,
+                                      config const& cfg)
+{
+  if (provider == io_provider_type::kvikio) {
+    throw std::invalid_argument("planned_reactor_cpus: KvikIO is disabled");
+  }
+  return planned_reactor_cpus(n_reactors, cfg);
+}
+#endif
 
 rest_ioctx::rest_ioctx(std::shared_ptr<detail::pool_placement const> placement,
                        std::shared_ptr<rest_reactor::reactor_context> ctx)
@@ -135,6 +170,16 @@ rest_ioctx::rest_ioctx(std::shared_ptr<detail::pool_placement const> placement,
     std::size_t bytes = cfg.footer_resolve_stash_budget;
     if (bytes == config::footer_resolve_auto) { bytes = 2 * inflight * cfg.footer_probe_bytes; }
     _footer_budget = std::make_shared<exec::admission_control>(std::max<std::size_t>(bytes, 1));
+  }
+}
+
+void rest_ioctx::start()
+{
+  try {
+    templated_ioctx<rest_reactor>::start();
+  } catch (...) {
+    shutdown();
+    throw;
   }
 }
 

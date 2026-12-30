@@ -91,7 +91,7 @@ std::unique_ptr<cache::cache_handle> advising_reader::route(std::size_t offset,
   if (auto const prepared = cache->prepare(handle, true);
       prepared != cache::prepare_result::prepared) {
     CUCASCADE_LOG_DEBUG("advising_reader: {} [{}, +{}) advised but not staged ({})",
-                        path,
+                        detail::diagnostic_path(path),
                         offset,
                         size,
                         static_cast<int>(prepared));

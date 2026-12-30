@@ -61,7 +61,7 @@ namespace {
 /// uring / rest reactors stage device reads through it and size their bounce
 /// slots from its block size.
 cucascade::memory::fixed_size_host_memory_resource* first_host_resource(
-  cucascade::memory::memory_reservation_manager& rm)
+  cucascade::memory::memory_reservation_manager const& rm)
 {
   auto host_spaces = rm.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
   if (host_spaces.empty()) { return nullptr; }
@@ -309,6 +309,20 @@ factory_type make_rest_ioctx_factory(
       return nullptr;
     }
   };
+}
+
+std::size_t planned_rest_host_staging_bytes(
+  io_config const& config, cucascade::memory::memory_reservation_manager const& reservation_manager)
+{
+  if (config.provider != io_provider_type::kvikio) { return 0; }
+#ifdef CUCASCADE_ENABLE_KVIKIO
+  auto const* host_mr = first_host_resource(reservation_manager);
+  return rest::kvikio_rest_ioctx::planned_host_staging_bytes(
+    config.rest_n_reactors, config.rest, host_mr);
+#else
+  std::ignore = reservation_manager;
+  return 0;
+#endif
 }
 
 // ---------------------------------------------------------------------------

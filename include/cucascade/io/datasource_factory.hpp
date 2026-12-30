@@ -187,9 +187,21 @@ io_context_registry::factory_type make_cufile_ioctx_factory();
 
 /// RESTful object-store (s3://) backend.  Builds a SigV4 authorizer from
 /// @c config.object_store and a @c rest_reactor::reactor_context from
-/// @c config.rest.  Returns a null ioctx when the object store is not
+/// @c config.rest. KvikIO uses the first HOST pool for staging, if present.
+/// Its blocks must be 4 KiB-aligned multiples of 4 KiB and CUDA-pinned with
+/// @c set_host_portability(true), even with one GPU.
+/// Returns a null ioctx when the object store is not
 /// configured (empty endpoint / credentials / region).
 io_context_registry::factory_type make_rest_ioctx_factory(
   cucascade::memory::memory_reservation_manager& reservation_manager);
+
+/// Exact total pinned host staging bytes a REST ioctx built from @p config and
+/// @p reservation_manager will hold after @c start(), evaluated on the calling
+/// thread's current CPU affinity.  Returns 0 for @c io_provider_type::native,
+/// when @p reservation_manager has no HOST pool, or when cuCascade was built
+/// with @c CUCASCADE_ENABLE_KVIKIO=OFF.  Borrows no staging blocks and starts no threads.
+[[nodiscard]] std::size_t planned_rest_host_staging_bytes(
+  io_config const& config,
+  cucascade::memory::memory_reservation_manager const& reservation_manager);
 
 }  // namespace cucascade::io

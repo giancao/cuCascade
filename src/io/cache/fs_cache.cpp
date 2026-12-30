@@ -23,7 +23,11 @@
 #include <cucascade/io/cache/fs_cache.hpp>
 #include <cucascade/io/cache/types.hpp>
 #include <cucascade/io/io_context.hpp>
+#include <cucascade/io/io_errors.hpp>
 #include <cucascade/io/io_request.hpp>
+#ifdef CUCASCADE_ENABLE_KVIKIO
+#include <cucascade/io/rest/kvikio_rest_ioctx.hpp>
+#endif
 #include <cucascade/io/types.hpp>
 #include <cucascade/log/logging.hpp>
 #include <cucascade/memory/topology_index.hpp>
@@ -350,6 +354,10 @@ bool merge_device_miss(std::vector<prepared_io_slice>& prepared,
 }  // namespace
 
 struct fs_cache::cached_copy_retirement {
+#ifdef CUCASCADE_ENABLE_KVIKIO
+  // Unlike a backend read, a cache hit has no transport job keeping the pool active.
+  std::shared_ptr<ioctx> rest_owner;
+#endif
   std::vector<cached_chunk*> pins;
   std::shared_ptr<cache_generation> generation;
   std::shared_ptr<exec::completion_controller::slot> lifetime;
@@ -405,6 +413,10 @@ struct fs_cache::cached_copy_retirement {
   {
     io::detail::defer_destroy_scope const guard;
     if (finished.exchange(true, std::memory_order_acq_rel)) { return; }
+#ifdef CUCASCADE_ENABLE_KVIKIO
+    // Drop the last owner under the guard, even if the waiter outlives this call.
+    auto keep = std::move(rest_owner);
+#endif
     // A continuation may destroy its CUDA context as soon as the future is ready.
     copies_done.reset();
     release_pins();
@@ -426,6 +438,10 @@ struct fs_cache::cached_copy_retirement {
   {
     io::detail::defer_destroy_scope const guard;
     if (finished.exchange(true, std::memory_order_acq_rel)) { return; }
+#ifdef CUCASCADE_ENABLE_KVIKIO
+    // Drop the last owner under the guard, even if the waiter outlives this call.
+    auto keep = std::move(rest_owner);
+#endif
     release_pins();
     generation.reset();
     coordinator->report_error(std::move(err));
@@ -848,7 +864,8 @@ void fs_cache::invalidate(std::string_view object_path) noexcept
     }
   } catch (...) {
     // Only taking the map lock can fail here (std::system_error).
-    CUCASCADE_LOG_ERROR("[fs_cache] invalidate failed for '{}'", object_path);
+    CUCASCADE_LOG_ERROR("[fs_cache] invalidate failed for '{}'",
+                        cucascade::io::detail::diagnostic_path(object_path));
   }
 }
 
@@ -1716,6 +1733,11 @@ exec::semi_future<std::size_t> fs_cache::device_read_ranges_async(
         retirement->lifetime    = lifetime;
         retirement->coordinator = coordinator;
         if (_io_ctx != nullptr) {
+#ifdef CUCASCADE_ENABLE_KVIKIO
+          if (dynamic_cast<rest::kvikio_rest_ioctx*>(_io_ctx)) {
+            retirement->rest_owner = _io_ctx->weak_from_this().lock();
+          }
+#endif
           retirement->attribution      = _io_ctx->attribution_ledger();
           retirement->attribution_role = _io_ctx->attribution_role();
         }

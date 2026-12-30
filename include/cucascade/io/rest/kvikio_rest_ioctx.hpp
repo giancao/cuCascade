@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <cucascade/exec/invocable.hpp>
 #include <cucascade/exec/semi_future.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/object_store_config.hpp>
@@ -64,7 +65,9 @@ namespace cucascade::io::rest {
  * @c rest::config::staging_budget_bytes is undersized.
  */
 class kvikio_rest_ioctx final : public ioctx {
-  struct passkey {};
+  struct passkey {
+    explicit passkey() = default;
+  };
 
  public:
   /// Create a read-only KvikIO HTTP/S3 @c ioctx (parked until @ref start).
@@ -72,10 +75,12 @@ class kvikio_rest_ioctx final : public ioctx {
   /// @param n_reactors   Total HTTP reactor count (0 = auto-size from egress NIC IRQs).
   /// @param cfg          REST reactor / TLS / staging configuration.
   /// @param object_store S3 endpoint/region/credentials (all empty for direct http(s):// only).
-  /// @param host_mr      Optional pinned HOST staging resource for pure-device reads
+  /// @param host_mr      Optional portable CUDA-pinned HOST resource with 4 KiB-aligned blocks
+  ///                     of a multiple of 4 KiB. Use set_host_portability(true) even with one GPU
   ///                     (nullptr = 0-GPU host-only context with zero CUDA calls).
   /// @param domain       Lifetime domain owning @p host_mr's memory manager (inferred from
-  ///                     @p host_mr when null; required for standalone @p host_mr).
+  ///                     @p host_mr when null; required for standalone @p host_mr). The resource
+  ///                     and domain must outlive the context and deferred cleanup.
   [[nodiscard]] static std::shared_ptr<kvikio_rest_ioctx> create(
     std::size_t n_reactors,
     config const& cfg,
@@ -85,11 +90,18 @@ class kvikio_rest_ioctx final : public ioctx {
 
   /// Exact total pinned host staging bytes that @ref start would borrow for a
   /// context constructed with (@p n_reactors, @p cfg, @p host_mr).  Returns 0
-  /// when @p host_mr is null.  Does not allocate memory or start threads.
+  /// when @p host_mr is null.  Does not borrow staging blocks or start threads.
   [[nodiscard]] static std::size_t planned_host_staging_bytes(
     std::size_t n_reactors,
     config const& cfg,
     cucascade::memory::fixed_size_host_memory_resource const* host_mr);
+
+  /// Register once before start on a KvikIO REST context with external HOST staging.
+  /// A failed start leaves the registration intact for a retry. After a successful start,
+  /// notify once when its blocks have been returned, including deferred teardown.
+  /// The observer must not re-enter the context or hold a reference to it.
+  /// Throws for an incompatible context, a disabled backend or duplicate/late registration.
+  static void on_staging_release(ioctx& context, exec::invocable<void() noexcept> observer);
 
   kvikio_rest_ioctx(passkey,
                     std::size_t n_reactors,
@@ -206,7 +218,6 @@ class kvikio_rest_ioctx final : public ioctx {
   };
 
   static void custom_delete(kvikio_rest_ioctx* ptr) noexcept;
-  void check_staging_contention(bool is_shutdown) const noexcept;
 
   std::size_t _n_reactors{0};
   config _config;

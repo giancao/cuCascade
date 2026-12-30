@@ -169,7 +169,6 @@ struct batch_job {
   struct target {
     std::size_t slice_index{0};
     cache::cached_chunk* chunk{nullptr};  ///< non-null for fragmented cache chunks
-    bool has_host_target{false};
     bool submitted{false};
     std::atomic<bool> reported{false};
   };
@@ -192,6 +191,7 @@ struct batch_job {
   std::shared_ptr<kx::IoContext> kx_ctx;
   std::atomic<bool> const* ctx_closed{nullptr};
   char const* caller_tag{"kvikio_ioctx"};
+  bool defer_host_publication{false};
 
   std::vector<prepared_io_slice> slices;
   std::vector<kx::HostChunk> host_chunks;
@@ -250,6 +250,9 @@ struct batch_job {
       auto& t = job->targets[idx];
       if (!t.submitted) { continue; }
       if (t.reported.exchange(true, std::memory_order_acq_rel)) { continue; }
+      // Only local io_uring allows a ready target to be released before
+      // terminal completion. For HTTP, remember valid siblings across errors.
+      if (job->defer_host_publication) { continue; }
       if (t.chunk == nullptr) {
         flush_cached();
         job->complete_target(t, true);
@@ -290,9 +293,10 @@ struct batch_job {
     // undelivered cache chunk as READY (A-P0-2).
     for (std::size_t i = 0; i < target_count; ++i) {
       auto& t = targets[i];
-      if (!t.reported.exchange(true, std::memory_order_acq_rel)) {
-        bool const target_ok = success && t.submitted && (t.chunk == nullptr);
-        complete_target(t, target_ok);
+      if (t.reported.load(std::memory_order_acquire)) {
+        if (defer_host_publication) { complete_target(t, true); }
+      } else {
+        complete_target(t, success && t.submitted && t.chunk == nullptr);
       }
     }
 
@@ -491,13 +495,13 @@ kvikio_io_object const& as_kvikio_object(io_object const& object,
                                 caller_tag);
   }
   if (expected_owner != nullptr && !file->owned_by(*expected_owner)) {
-    throw std::invalid_argument(std::string(caller_tag) +
-                                ": io_object was opened by a different " + caller_tag);
+    throw std::invalid_argument(std::string(caller_tag) + ": io_object was opened by a different " +
+                                caller_tag);
   }
   return *file;
 }
 
-void fail_unsubmitted_slices(std::vector<prepared_io_slice>& pending) noexcept
+static void fail_unsubmitted_slices(std::vector<prepared_io_slice>& pending) noexcept
 {
   for (auto& slice : pending) {
     if (slice.on_complete != nullptr) {
@@ -505,6 +509,20 @@ void fail_unsubmitted_slices(std::vector<prepared_io_slice>& pending) noexcept
       slice.on_complete.reset();
     }
   }
+}
+
+exec::semi_future<std::size_t> reject_mixed_readv(std::vector<prepared_io_slice>& pending,
+                                                  std::exception_ptr error) noexcept
+{
+  exec::semi_future<std::size_t> future;
+  try {
+    future = exec::make_semi_future<std::size_t>(std::move(error));
+  } catch (std::bad_alloc const&) {
+    // A ready state is required even to report allocation failure.
+    future = exec::make_semi_future<std::size_t>(std::current_exception());
+  }
+  fail_unsubmitted_slices(pending);
+  return future;
 }
 
 std::size_t run_host_read(ioctx const& owner,
@@ -560,6 +578,7 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
   auto submission_guard = std::move(submission);
 
   std::shared_ptr<batch_job> job;
+  exec::semi_future<std::size_t> future;
   try {
     auto const& file = as_kvikio_object(obj, &owner, caller_tag);
 
@@ -570,14 +589,17 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
     auto const file_owner       = file.shared_from_this();
     std::size_t const file_size = file.size();
 
-    job                     = std::make_shared<batch_job>();
-    job->ctx_keepalive      = std::move(keepalive);
-    job->kx_ctx             = std::move(kx_ctx);
-    job->ctx_closed         = &closed;
-    job->caller_tag         = caller_tag;
-    job->attribution.ledger = owner.attribution_ledger();
-    job->attribution.role   = owner.attribution_role();
+    job                         = std::make_shared<batch_job>();
+    job->ctx_keepalive          = std::move(keepalive);
+    job->kx_ctx                 = std::move(kx_ctx);
+    job->ctx_closed             = &closed;
+    job->caller_tag             = caller_tag;
+    job->defer_host_publication = owner.type() == io_context_type::restful;
+    job->attribution.ledger     = owner.attribution_ledger();
+    job->attribution.role       = owner.attribution_role();
 
+    // Even inline EOF callbacks can release resources needed to construct a result.
+    future = job->promise.get_semi_future();
     job->slices.reserve(input_slices.size());
     int resolved_current_device = -1;
 
@@ -590,12 +612,11 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
       if (slice.rng.size == 0 || slice.rng.offset >= file_size) {
         if (slice.is_fragmented()) {
           CUCASCADE_LOG_WARN(
-            "{}: dropping fragmented slice [{}, +{}) outside object '{}' of {} bytes; "
+            "{}: dropping fragmented slice [{}, +{}) outside object of {} bytes; "
             "caller must clamp to EOF",
             caller_tag,
             slice.rng.offset,
             slice.rng.size,
-            file.object_path(),
             file_size);
         }
         if (slice.on_complete != nullptr) {
@@ -610,9 +631,9 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
                                     ": slice has neither host nor device target");
       }
       if (slice.has_device_request() && !has_device_staging) {
-        throw std::system_error(std::make_error_code(std::errc::not_supported),
-                                std::string(caller_tag) +
-                                  ": device read on a 0-GPU host-only context");
+        throw std::system_error(
+          std::make_error_code(std::errc::not_supported),
+          std::string(caller_tag) + ": device read on a 0-GPU host-only context");
       }
 
       slice.rng.size = std::min(slice.rng.size, file_size - slice.rng.offset);
@@ -644,7 +665,10 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
       job->slices.push_back(std::move(slice));
     }
 
-    if (job->slices.empty()) { return exec::make_semi_future<std::size_t>(0); }
+    if (job->slices.empty()) {
+      job->promise.set_value(std::size_t{0});
+      return future;
+    }
 
     // Pin nullptr -> cudaStreamLegacy and replace cudaStreamPerThread with a borrowed stand-in
     // stream (kept alive via `slice.d_buffer.stream_owner` inside `job->slices`), matching
@@ -693,7 +717,6 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
         auto& t               = job->targets[tid];
         t.slice_index         = si;
         t.chunk               = nullptr;
-        t.has_host_target     = s.is_contiguous();
         t.submitted           = true;
 
         kx::ReadSlice rs{};
@@ -725,8 +748,7 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
       }
       auto const frags = s.h_buffer.fragments();
       if (frags.empty()) {
-        throw std::invalid_argument(std::string(caller_tag) +
-                                    ": fragmented slice has no chunks");
+        throw std::invalid_argument(std::string(caller_tag) + ": fragmented slice has no chunks");
       }
 
       struct chunk_piece {
@@ -742,7 +764,6 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
         auto& t               = job->targets[tid];
         t.slice_index         = si;
         t.chunk               = chunk;
-        t.has_host_target     = true;
         t.submitted           = false;
 
         if (chunk == nullptr || chunk->data == nullptr) {
@@ -934,7 +955,8 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
       for (std::size_t i = 0; i < job->target_count; ++i) {
         job->complete_target(job->targets[i], false);
       }
-      return exec::make_semi_future<std::size_t>(0);
+      job->promise.set_value(std::size_t{0});
+      return future;
     }
 
     // 6. Connect EVERY sub-batch BEFORE starting ANY sub-batch, so any synchronous
@@ -955,8 +977,7 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
       }});
     }
 
-    // 7. Arm self-ownership & fan-in counter, retrieve future, then start all sub-batches.
-    auto future = job->promise.get_semi_future();
+    // 7. Arm self-ownership & fan-in counter, then start all sub-batches.
     job->pending_batches.store(job->sub_batches.size(), std::memory_order_release);
     job->self = job;
 
@@ -969,7 +990,7 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
     auto translated = translate_exception(
       std::current_exception(), closed.load(std::memory_order_acquire), caller_tag);
     if (job != nullptr) {
-      fail_unsubmitted_slices(job->slices);
+      job->promise.set_exception(translated);
       job->attribution.commit_failure(translated);
     } else {
       io_attribution_commit attr{};
@@ -977,8 +998,11 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
       attr.role   = owner.attribution_role();
       attr.commit_failure(translated);
     }
+    // The future is acquired before moving a single input slice.
+    if (!future.valid()) { return reject_mixed_readv(input_slices, std::move(translated)); }
+    fail_unsubmitted_slices(job->slices);
     fail_unsubmitted_slices(input_slices);
-    return exec::make_semi_future<std::size_t>(std::move(translated));
+    return future;
   }
 }
 
