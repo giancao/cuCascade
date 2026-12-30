@@ -71,7 +71,7 @@ using cucascade::io::host_buffer;
 using cucascade::io::io_attribution_role;
 using cucascade::io::io_config;
 using cucascade::io::io_priority;
-using cucascade::io::local_read_provider_type;
+using cucascade::io::io_provider_type;
 using cucascade::io::not_implemented_error;
 using cucascade::io::prepared_io_completion;
 using cucascade::io::prepared_io_slice;
@@ -159,7 +159,7 @@ struct scratch_file {
 TEST_CASE("kvikio_local_ioctx 0-GPU host-only reads, read-only contract, and ENOTSUP on device",
           "[kvikio][uring][io]")
 {
-  REQUIRE(cucascade::io::kvikio_local_reads_available());
+  REQUIRE(cucascade::io::kvikio_available());
 
   constexpr std::size_t bytes = (2UL << 20) + 123;
   scratch_file const file{bytes};

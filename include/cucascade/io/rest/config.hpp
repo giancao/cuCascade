@@ -295,6 +295,13 @@ struct config {
   /// cannot be honored as a hard cap.
   std::size_t footer_resolve_stash_budget{footer_resolve_auto};
 
+  /// Per-reactor pinned host staging budget (bytes) for pure-device reads on
+  /// KvikIO-backed REST contexts (matched to the local io_uring reactor's
+  /// 64 MiB/reactor default).  Pure host reads and dual-target (fs_cache)
+  /// reads use zero staging.  Raise this if warnings report staging waits
+  /// under high-concurrency uncached GPU reads.
+  std::size_t staging_budget_bytes{64UL << 20};
+
   /// The TLS policy with the deprecated @c ca_bundle_path / @c tls_verify aliases applied.
   [[nodiscard]] tls::config effective_tls() const
   {

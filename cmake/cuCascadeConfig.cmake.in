@@ -43,7 +43,7 @@ if(cuCascade_io_FOUND AND ("io" IN_LIST cuCascade_FIND_COMPONENTS
   find_dependency(PkgConfig REQUIRED)
   pkg_check_modules(LIBURING REQUIRED IMPORTED_TARGET liburing)
   find_dependency(OpenSSL REQUIRED)
-  if(@CUCASCADE_BUILD_STATIC_LIBS@ AND @CUCASCADE_ENABLE_KVIKIO_LOCAL_READS@
+  if(@CUCASCADE_BUILD_STATIC_LIBS@ AND @CUCASCADE_ENABLE_KVIKIO@
      AND NOT TARGET rapids_logger::rapids_logger)
     find_dependency(rapids_logger REQUIRED CONFIG)
   endif()

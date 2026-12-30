@@ -48,6 +48,10 @@
 #include <variant>
 #include <vector>
 
+namespace cucascade::io::rest {
+class kvikio_rest_ioctx;
+}
+
 namespace cucascade::io::uring {
 class kvikio_local_ioctx;
 }
@@ -320,6 +324,7 @@ class fs_cache {
   // entry point for the fadvise(scan_stage) protocol.  Friending them
   // keeps insert() out of the public API while still letting
   // fadvise dispatch through it.
+  friend class cucascade::io::rest::kvikio_rest_ioctx;
   friend class cucascade::io::uring::kvikio_local_ioctx;
   friend class cucascade::io::datasource;
   friend class cucascade::io::advising_reader;

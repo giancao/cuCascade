@@ -27,7 +27,8 @@
 #include <cucascade/io/rest/rest_ioctx.hpp>
 #include <cucascade/io/rest/s3/sigv4_authorizer.hpp>
 #include <cucascade/io/rest/s3/static_credentials.hpp>
-#ifdef CUCASCADE_ENABLE_KVIKIO_LOCAL_READS
+#ifdef CUCASCADE_ENABLE_KVIKIO
+#include <cucascade/io/rest/kvikio_rest_ioctx.hpp>
 #include <cucascade/io/uring/kvikio_local_ioctx.hpp>
 #endif
 #include <cucascade/io/uring/uring_ioctx.hpp>
@@ -119,7 +120,7 @@ std::vector<uring::uring_ioctx::device_group> uring_device_groups(
   return groups;
 }
 
-#ifdef CUCASCADE_ENABLE_KVIKIO_LOCAL_READS
+#ifdef CUCASCADE_ENABLE_KVIKIO
 std::vector<uring::kvikio_local_ioctx::device_group> kvikio_device_groups(
   cucascade::memory::memory_reservation_manager& rm,
   cucascade::memory::fixed_size_host_memory_resource* fallback_mr)
@@ -165,9 +166,9 @@ std::shared_ptr<rest::request_authorizer> make_s3_authorizer(const object_store_
 
 }  // namespace
 
-bool kvikio_local_reads_available() noexcept
+bool kvikio_available() noexcept
 {
-#ifdef CUCASCADE_ENABLE_KVIKIO_LOCAL_READS
+#ifdef CUCASCADE_ENABLE_KVIKIO
   return true;
 #else
   return false;
@@ -197,8 +198,8 @@ factory_type make_uring_ioctx_factory(
   return [&reservation_manager](const io_config& config) -> std::shared_ptr<ioctx> {
     try {
       auto* host_mr = first_host_resource(reservation_manager);
-      if (config.local_read_provider == local_read_provider_type::kvikio) {
-#ifdef CUCASCADE_ENABLE_KVIKIO_LOCAL_READS
+      if (config.provider == io_provider_type::kvikio) {
+#ifdef CUCASCADE_ENABLE_KVIKIO
         std::shared_ptr<uring::kvikio_local_ioctx> kv_ctx;
         auto const groups = kvikio_device_groups(reservation_manager, host_mr);
         if (!groups.empty()) {
@@ -222,8 +223,8 @@ factory_type make_uring_ioctx_factory(
         return kv_ctx;
 #else
         CUCASCADE_LOG_ERROR(
-          "make_uring_ioctx_factory: local_read_provider::kvikio requested, but cuCascade was "
-          "built with CUCASCADE_ENABLE_KVIKIO_LOCAL_READS=OFF");
+          "make_uring_ioctx_factory: io_provider_type::kvikio requested, but cuCascade was "
+          "built with CUCASCADE_ENABLE_KVIKIO=OFF");
         return nullptr;
 #endif
       }
@@ -259,13 +260,6 @@ factory_type make_rest_ioctx_factory(
 {
   return [&reservation_manager](const io_config& config) -> std::shared_ptr<ioctx> {
     try {
-      auto authorizer = make_s3_authorizer(config.object_store);
-      if (!authorizer) {
-        CUCASCADE_LOG_WARN(
-          "make_rest_ioctx_factory: object store not configured (endpoint / credentials / "
-          "region missing); REST backend disabled");
-        return nullptr;
-      }
       auto* host_mr = first_host_resource(reservation_manager);
       auto rest_cfg = config.rest;
       // The object store owns the endpoint and its TLS trust; the reactor's
@@ -273,9 +267,43 @@ factory_type make_rest_ioctx_factory(
       // presigns for, so source these from object_store rather than rest config.
       rest_cfg.ca_bundle_path = config.object_store.ca_bundle_path;
       rest_cfg.tls_verify     = config.object_store.tls_verify;
-      auto ctx                = std::make_shared<rest::rest_reactor::reactor_context>(
+
+      if (config.provider == io_provider_type::kvikio) {
+#ifdef CUCASCADE_ENABLE_KVIKIO
+        if (config.object_store.endpoint.empty() || config.object_store.region.empty() ||
+            config.object_store.access_key.empty() || config.object_store.secret_key.empty()) {
+          CUCASCADE_LOG_WARN(
+            "make_rest_ioctx_factory: object store not configured (endpoint / credentials / "
+            "region missing); REST backend disabled");
+          return nullptr;
+        }
+        auto kv_ctx = rest::kvikio_rest_ioctx::create(config.rest_n_reactors,
+                                                      rest_cfg,
+                                                      config.object_store,
+                                                      host_mr,
+                                                      &reservation_manager.get_lifetime_domain());
+        kv_ctx->set_attribution_role(io_attribution_role::scan_kvikio);
+        return kv_ctx;
+#else
+        CUCASCADE_LOG_ERROR(
+          "make_rest_ioctx_factory: io_provider_type::kvikio requested, but cuCascade was "
+          "built with CUCASCADE_ENABLE_KVIKIO=OFF");
+        return nullptr;
+#endif
+      }
+
+      auto authorizer = make_s3_authorizer(config.object_store);
+      if (!authorizer) {
+        CUCASCADE_LOG_WARN(
+          "make_rest_ioctx_factory: object store not configured (endpoint / credentials / "
+          "region missing); REST backend disabled");
+        return nullptr;
+      }
+      auto ctx = std::make_shared<rest::rest_reactor::reactor_context>(
         std::move(rest_cfg), std::move(authorizer), host_mr);
-      return std::make_shared<rest::rest_ioctx>(config.rest_n_reactors, std::move(ctx));
+      auto io_ctx = std::make_shared<rest::rest_ioctx>(config.rest_n_reactors, std::move(ctx));
+      io_ctx->set_attribution_role(io_attribution_role::scan_native);
+      return io_ctx;
     } catch (const std::exception& e) {
       CUCASCADE_LOG_ERROR("make_rest_ioctx_factory: construction failed: {}", e.what());
       return nullptr;
@@ -300,16 +328,15 @@ io_context_registry::io_context_registry(
       "backend (cufile.h was not found at configure time)");
   }
 #endif
-  if (_prefer_cufile && _config.local_read_provider == local_read_provider_type::kvikio) {
+  if (_prefer_cufile && _config.provider == io_provider_type::kvikio) {
     throw std::invalid_argument(
-      "io_context_registry: local_read_provider::kvikio cannot be combined with "
+      "io_context_registry: io_provider_type::kvikio cannot be combined with "
       "io_backend::cufile (requires io_backend::native)");
   }
-  if (_config.local_read_provider == local_read_provider_type::kvikio &&
-      !kvikio_local_reads_available()) {
+  if (_config.provider == io_provider_type::kvikio && !kvikio_available()) {
     throw std::invalid_argument(
-      "io_context_registry: local_read_provider::kvikio requested, but this cuCascade build was "
-      "configured with CUCASCADE_ENABLE_KVIKIO_LOCAL_READS=OFF");
+      "io_context_registry: io_provider_type::kvikio requested, but this cuCascade build was "
+      "configured with CUCASCADE_ENABLE_KVIKIO=OFF");
   }
   // uring / rest claim paths via their reactor's static supports() (local
   // files and s3:// URLs respectively).  There is no catch-all: a path no

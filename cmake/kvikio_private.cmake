@@ -15,16 +15,17 @@
 # the License.
 # =============================================================================
 
-# KvikIO from the kvikio submodule, for the local read-only io_uring context
-# (src/io/uring/kvikio_local_ioctx.cpp). It is built in its own CMake project as
-# a static library whose namespace is renamed at compile time, so it never meets
-# the libkvikio.so that libcudf loads: the two copies share no symbol name, and
-# no kvikio::kvikio target appears in this project for libcudf's or libcuvs's
-# package configuration to collide with.
+# KvikIO from the kvikio submodule, for the local and HTTP/S3 read-only io_uring
+# contexts (src/io/detail/kvikio_adapter.cpp,
+# src/io/uring/kvikio_local_ioctx.cpp, src/io/rest/kvikio_rest_ioctx.cpp). It is
+# built in its own CMake project as a static library whose namespace is renamed
+# at compile time, so it never meets the libkvikio.so that libcudf loads: the
+# two copies share no symbol name, and no kvikio::kvikio target appears in this
+# project for libcudf's or libcuvs's package configuration to collide with.
 #
 # Defines cucascade_kvikio, a link-only imported target, and
-# CUCASCADE_KVIKIO_INCLUDE_DIR / CUCASCADE_KVIKIO_DEFINITION for the one source
-# that includes KvikIO's headers.
+# CUCASCADE_KVIKIO_INCLUDE_DIR / CUCASCADE_KVIKIO_DEFINITION for the adapter
+# sources that include KvikIO's headers.
 
 include(ExternalProject)
 
@@ -38,7 +39,7 @@ set(CUCASCADE_KVIKIO_SOURCE_DIR
 if(NOT EXISTS "${CUCASCADE_KVIKIO_SOURCE_DIR}/CMakeLists.txt")
   message(
     FATAL_ERROR
-      "CUCASCADE_ENABLE_KVIKIO_LOCAL_READS needs the kvikio submodule: git submodule update --init kvikio"
+      "CUCASCADE_ENABLE_KVIKIO needs the kvikio submodule: git submodule update --init kvikio"
   )
 endif()
 
@@ -51,6 +52,8 @@ set(CUCASCADE_KVIKIO_ARCHIVE
     CACHE INTERNAL "Path to private KvikIO static archive")
 set(CUCASCADE_KVIKIO_HEADER_SENTINEL
     "${CUCASCADE_KVIKIO_INCLUDE_DIR}/kvikio/experimental/io_context.hpp")
+set(CUCASCADE_KVIKIO_HTTP_HEADER_SENTINEL
+    "${CUCASCADE_KVIKIO_INCLUDE_DIR}/kvikio/experimental/http_options.hpp")
 
 if(CMAKE_BUILD_TYPE)
   set(_kvikio_build_type "${CMAKE_BUILD_TYPE}")
@@ -83,9 +86,11 @@ ExternalProject_Add(
     -DKvikIO_BUILD_NSYS_PLUGIN=OFF
     -DKvikIO_REMOTE_SUPPORT=OFF
     -DKvikIO_IO_URING_SUPPORT=ON
+    -DKvikIO_IO_URING_HTTP_SUPPORT=ON
     INSTALL_BYPRODUCTS
     "${_kvikio_archive}"
     "${CUCASCADE_KVIKIO_HEADER_SENTINEL}"
+    "${CUCASCADE_KVIKIO_HTTP_HEADER_SENTINEL}"
   USES_TERMINAL_CONFIGURE ON
   USES_TERMINAL_BUILD ON)
 
@@ -98,6 +103,6 @@ set_target_properties(
   PROPERTIES
     IMPORTED_LOCATION "${_kvikio_archive}"
     INTERFACE_LINK_LIBRARIES
-    "PkgConfig::LIBURING;rapids_logger::rapids_logger;Threads::Threads;${CMAKE_DL_LIBS}"
+    "PkgConfig::LIBURING;OpenSSL::SSL;OpenSSL::Crypto;rapids_logger::rapids_logger;Threads::Threads;${CMAKE_DL_LIBS}"
 )
 add_dependencies(cucascade_kvikio cucascade_kvikio_build)

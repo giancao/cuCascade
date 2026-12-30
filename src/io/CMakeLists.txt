@@ -49,18 +49,22 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/tls/sources.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/rest/http/sources.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/rest/net/sources.cmake)
 
-# Local read-only io_uring context through KvikIO: the one source that includes
-# KvikIO's headers, with the private copy's namespace (see
+# Local and HTTP/S3 read-only io_uring contexts through KvikIO: the only sources
+# that include KvikIO's headers, with the private copy's namespace (see
 # cmake/kvikio_private.cmake).
-if(CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
-  target_sources(
-    cucascade_io_objects
-    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/uring/kvikio_local_ioctx.cpp)
+if(CUCASCADE_ENABLE_KVIKIO)
+  set(_cucascade_kvikio_sources
+      ${CMAKE_CURRENT_SOURCE_DIR}/detail/kvikio_adapter.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/uring/kvikio_local_ioctx.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/rest/kvikio_rest_ioctx.cpp)
+  target_sources(cucascade_io_objects PRIVATE ${_cucascade_kvikio_sources})
   set_source_files_properties(
-    ${CMAKE_CURRENT_SOURCE_DIR}/uring/kvikio_local_ioctx.cpp TARGET_DIRECTORY
-    cucascade_io_objects
-    PROPERTIES COMPILE_DEFINITIONS "${CUCASCADE_KVIKIO_DEFINITION}"
-               OBJECT_DEPENDS "${CUCASCADE_KVIKIO_HEADER_SENTINEL}")
+    ${_cucascade_kvikio_sources} TARGET_DIRECTORY cucascade_io_objects
+    PROPERTIES
+      COMPILE_DEFINITIONS "${CUCASCADE_KVIKIO_DEFINITION}"
+      OBJECT_DEPENDS
+      "${CUCASCADE_KVIKIO_HEADER_SENTINEL};${CUCASCADE_KVIKIO_HTTP_HEADER_SENTINEL}"
+  )
   # BEFORE: KvikIO's (and its stdexec's) headers, ahead of the environment's
   # include/kvikio, which libcudf's KvikIO installed. No other source of this
   # target includes from it.

@@ -1,0 +1,232 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include <cucascade/exec/semi_future.hpp>
+#include <cucascade/io/io_context.hpp>
+#include <cucascade/io/object_store_config.hpp>
+#include <cucascade/io/rest/config.hpp>
+#include <cucascade/io/rest/footer_types.hpp>
+#include <cucascade/io/rest/rest_reactor.hpp>
+#include <cucascade/io/rest/s3/list_parser.hpp>
+#include <cucascade/memory/lifetime_domain.hpp>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <shared_mutex>
+#include <span>
+#include <stop_token>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace cucascade::memory {
+class fixed_size_host_memory_resource;
+}  // namespace cucascade::memory
+
+namespace cucascade::io::rest {
+
+/**
+ * @brief Read-only HTTP/1.1 + S3 io_uring @c ioctx backed by KvikIO's
+ *        @c kvikio::experimental::IoContext.
+ *
+ * Public header is intentionally KvikIO-free; KvikIO's headers are isolated
+ * inside @c src/io/rest/kvikio_rest_ioctx.cpp (compiled with the private
+ * @c cucascade_kvikio namespace).
+ *
+ * Lazy staging & thread startup: @ref create validates configuration and
+ * credentials without borrowing pinned host staging blocks or starting reactor
+ * threads (@ref host_staging_bytes returns 0 until @ref start).  Calling
+ * @ref start borrows the configured per-reactor pinned staging pool (default
+ * 64 MiB/reactor when @p host_mr is non-null, matching local @c uring_ioctx)
+ * and launches KvikIO's HTTP reactor pool.  Pure host reads and dual-target
+ * (@c fs_cache) reads consume zero staging; pure-device reads recycle the
+ * pre-borrowed staging pool and warn once if sustained staging waits indicate
+ * @c rest::config::staging_budget_bytes is undersized.
+ */
+class kvikio_rest_ioctx final : public ioctx {
+  struct passkey {};
+
+ public:
+  /// Create a read-only KvikIO HTTP/S3 @c ioctx (parked until @ref start).
+  ///
+  /// @param n_reactors   Total HTTP reactor count (0 = auto-size from egress NIC IRQs).
+  /// @param cfg          REST reactor / TLS / staging configuration.
+  /// @param object_store S3 endpoint/region/credentials (all empty for direct http(s):// only).
+  /// @param host_mr      Optional pinned HOST staging resource for pure-device reads
+  ///                     (nullptr = 0-GPU host-only context with zero CUDA calls).
+  /// @param domain       Lifetime domain owning @p host_mr's memory manager (inferred from
+  ///                     @p host_mr when null; required for standalone @p host_mr).
+  [[nodiscard]] static std::shared_ptr<kvikio_rest_ioctx> create(
+    std::size_t n_reactors,
+    config const& cfg,
+    object_store_config const& object_store,
+    cucascade::memory::fixed_size_host_memory_resource* host_mr = nullptr,
+    cucascade::memory::lifetime_domain* domain                  = nullptr);
+
+  /// Exact total pinned host staging bytes that @ref start would borrow for a
+  /// context constructed with (@p n_reactors, @p cfg, @p host_mr).  Returns 0
+  /// when @p host_mr is null.  Does not allocate memory or start threads.
+  [[nodiscard]] static std::size_t planned_host_staging_bytes(
+    std::size_t n_reactors,
+    config const& cfg,
+    cucascade::memory::fixed_size_host_memory_resource const* host_mr);
+
+  kvikio_rest_ioctx(passkey,
+                    std::size_t n_reactors,
+                    config const& cfg,
+                    object_store_config const& object_store,
+                    cucascade::memory::fixed_size_host_memory_resource* host_mr,
+                    std::size_t staging_block_size,
+                    cucascade::memory::lifetime_domain* domain,
+                    bool has_authorizer);
+
+  ~kvikio_rest_ioctx() override;
+
+  kvikio_rest_ioctx(kvikio_rest_ioctx const&)            = delete;
+  kvikio_rest_ioctx& operator=(kvikio_rest_ioctx const&) = delete;
+
+  void start() override;
+  void shutdown() noexcept override;
+
+  [[nodiscard]] io_context_type type() const noexcept override { return io_context_type::restful; }
+
+  [[nodiscard]] bool supports(std::string_view path) const noexcept override;
+
+  [[nodiscard]] bool supports_device_read() const noexcept override { return _host_mr != nullptr; }
+  [[nodiscard]] bool supports_host_to_device_read() const noexcept override
+  {
+    return _host_mr != nullptr;
+  }
+  [[nodiscard]] bool supports_vector_host_read() const noexcept override { return true; }
+  [[nodiscard]] bool supports_device_range_read() const noexcept override
+  {
+    return _host_mr != nullptr;
+  }
+  [[nodiscard]] bool supports_write() const noexcept override { return false; }
+  [[nodiscard]] bool supports_device_write() const noexcept override { return false; }
+  [[nodiscard]] bool prefers_bulk_io() const noexcept override { return true; }
+
+  [[nodiscard]] std::size_t min_alignment_requirement() const noexcept override
+  {
+    return _config.min_alignment_requirement();
+  }
+  [[nodiscard]] std::size_t merge_gap_size() const noexcept override
+  {
+    return _config.merge_gap_size();
+  }
+  [[nodiscard]] std::size_t n_max_concurrent_scans() const noexcept override
+  {
+    return _config.n_max_concurrent_scans;
+  }
+  [[nodiscard]] std::size_t staging_block_size() const noexcept override
+  {
+    return _staging_block_size;
+  }
+
+  /// Total pinned host staging bytes currently held by this context (0 until @ref start).
+  [[nodiscard]] std::size_t host_staging_bytes() const noexcept override;
+
+  /// Cumulative transport counters aggregated across all KvikIO HTTP reactors.
+  [[nodiscard]] transport_stats stats() const noexcept;
+
+  [[nodiscard]] std::vector<byte_range> align_and_coalesce(
+    std::span<byte_range const> ranges,
+    std::optional<std::size_t> alignment = std::nullopt) const noexcept override;
+
+  void warmup(std::string_view bucket_url) noexcept override;
+
+  void list_objects_paged(std::string_view bucket,
+                          std::string_view prefix,
+                          std::size_t page_size,
+                          std::function<bool(s3::list_objects_v2_page const&)> const& sink,
+                          std::optional<std::size_t> max_scanned = std::nullopt) override;
+
+  [[nodiscard]] std::vector<s3::list_entry> list_objects(
+    std::string_view bucket,
+    std::string_view prefix,
+    std::size_t page_size               = 1000,
+    std::optional<std::size_t> max_keys = std::nullopt) override;
+
+  [[nodiscard]] std::size_t list_max_matches() const override;
+
+  void resolve_footer_objects(std::span<std::string const> paths,
+                              std::function<void(footer_resolve_result)> const& on_result,
+                              std::stop_token stop = {}) override;
+
+  [[nodiscard]] std::size_t footer_stash_reserved_bytes() const noexcept override;
+  [[nodiscard]] std::size_t footer_stash_reserved_peak_bytes() const noexcept override;
+
+  std::size_t host_read_io(io_object const& obj,
+                           std::size_t offset,
+                           std::size_t size,
+                           std::uint8_t* dst) override;
+
+  exec::semi_future<std::size_t> mixed_readv_async_io(
+    io_object const& obj, std::vector<prepared_io_slice>&& slices) noexcept override;
+
+ protected:
+  std::shared_ptr<io_object> create_io_object(std::string path) override;
+  std::shared_ptr<io_object> create_io_object(std::string path, open_hint hint) override;
+  std::shared_ptr<io_object> create_io_object(std::string path, std::uint64_t known_size) override;
+  void validate_read_admission(io_object const& obj) const override;
+  [[nodiscard]] bool host_read_io_records_failure() const noexcept override { return true; }
+
+ private:
+  struct impl;
+
+  enum class lifecycle_state : std::uint8_t { constructed, running, closed };
+
+  struct destroy_node : cucascade::memory::deferred_destroy_node {
+    kvikio_rest_ioctx* self{nullptr};
+  };
+
+  struct close_node : cucascade::memory::deferred_destroy_node {
+    kvikio_rest_ioctx* self{nullptr};
+    std::shared_ptr<ioctx> keepalive;
+  };
+
+  static void custom_delete(kvikio_rest_ioctx* ptr) noexcept;
+  void check_staging_contention(bool is_shutdown) const noexcept;
+
+  std::size_t _n_reactors{0};
+  config _config;
+  object_store_config _object_store;
+  cucascade::memory::fixed_size_host_memory_resource* _host_mr{nullptr};
+  std::size_t _staging_block_size{0};
+  cucascade::memory::lifetime_domain* _lifetime_domain{nullptr};
+  bool _has_authorizer{false};
+
+  mutable std::shared_mutex _lifecycle_mtx;
+  lifecycle_state _state{lifecycle_state::constructed};
+  std::atomic<bool> _closed{false};
+  std::atomic<bool> _close_enqueued{false};
+  std::atomic<std::size_t> _effective_reactors{0};
+  mutable std::atomic<std::uint64_t> _pure_device_batches{0};
+  mutable std::atomic<bool> _staging_wait_warned{false};
+
+  destroy_node _destroy_node;
+  close_node _close_node;
+  std::unique_ptr<impl> _impl;
+};
+
+}  // namespace cucascade::io::rest

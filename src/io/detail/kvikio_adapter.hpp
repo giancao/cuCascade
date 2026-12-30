@@ -1,0 +1,246 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+// Internal header included ONLY by translation units compiled with
+// -Dkvikio=cucascade_kvikio (src/io/detail/kvikio_adapter.cpp,
+// src/io/uring/kvikio_local_ioctx.cpp, src/io/rest/kvikio_rest_ioctx.cpp).
+// Hidden visibility keeps every private KvikIO symbol out of libcucascade_io.so.
+
+#include <cucascade/exec/semi_future.hpp>
+#include <cucascade/io/io_context.hpp>
+#include <cucascade/io/types.hpp>
+#include <cucascade/memory/fixed_size_host_memory_resource.hpp>
+#include <cucascade/memory/lifetime_domain.hpp>
+
+#include <kvikio/experimental/io_context.hpp>
+
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace cucascade::io::detail::kvikio_adapter {
+
+/// Submission-scope tracker so @c shutdown() waits for in-flight synchronous
+/// validation / sender-start intervals before invoking @c kx::IoContext::close().
+/// Pure STL with inline-only methods; declared at default visibility so public
+/// pimpl structs can embed it without `-Wattributes` diagnostics.
+struct submission_tracker {
+  std::atomic<std::size_t> submitting{0};
+
+  struct scope {
+    submission_tracker* owner{nullptr};
+
+    scope() noexcept = default;
+    explicit scope(submission_tracker* tracker) noexcept : owner(tracker) {}
+    scope(scope const&)            = delete;
+    scope& operator=(scope const&) = delete;
+    scope(scope&& other) noexcept : owner(other.owner) { other.owner = nullptr; }
+    scope& operator=(scope&& other) noexcept
+    {
+      if (this != &other) {
+        release();
+        owner       = other.owner;
+        other.owner = nullptr;
+      }
+      return *this;
+    }
+
+    ~scope() noexcept { release(); }
+
+    void release() noexcept
+    {
+      if (owner != nullptr) {
+        auto* t = owner;
+        owner   = nullptr;
+        if (t->submitting.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+          t->submitting.notify_all();
+        }
+      }
+    }
+  };
+
+  void wait_idle() const noexcept
+  {
+    for (auto n = submitting.load(std::memory_order_acquire); n != 0;
+         n      = submitting.load(std::memory_order_acquire)) {
+      submitting.wait(n, std::memory_order_acquire);
+    }
+  }
+};
+
+}  // namespace cucascade::io::detail::kvikio_adapter
+
+#pragma GCC visibility push(hidden)
+
+namespace cucascade::io::detail::kvikio_adapter {
+
+namespace kx = kvikio::experimental;
+
+/// Install the one-time bridge from KvikIO's private logger to CUCASCADE_LOG_*.
+void forward_kvikio_logs(char const* caller_tag) noexcept;
+
+/// Build a `std::system_error(operation_canceled)` exception_ptr without throwing.
+[[nodiscard]] std::exception_ptr make_canceled_ptr(char const* what) noexcept;
+
+/// Convert a CUDA driver CUresult into the corresponding CUDA runtime cudaError_t.
+[[nodiscard]] cudaError_t cu_result_to_cuda_error(CUresult code) noexcept;
+
+/// Translate KvikIO exceptions (NotImplementedError, ObjectChangedError,
+/// CredentialError, CudaError, closed-context std::logic_error) into cuCascade
+/// exception types.
+[[nodiscard]] std::exception_ptr translate_exception(std::exception_ptr ep,
+                                                     bool context_closed,
+                                                     char const* caller_tag) noexcept;
+
+/// Intersect a candidate CPU list with the calling process's affinity mask.
+[[nodiscard]] std::vector<int> intersect_with_process_affinity(std::vector<int> const& requested,
+                                                               char const* caller_tag);
+
+[[nodiscard]] kx::IoPriority to_kvikio_priority(io_priority priority) noexcept;
+
+[[nodiscard]] int current_cuda_device(char const* caller_tag);
+
+/// Borrowed HOST staging block owner whose destruction first returns every block to
+/// its @c fixed_size_host_memory_resource and then releases its borrow count on the
+/// owning @c lifetime_domain (R02).
+struct borrowed_staging_owner {
+  cucascade::memory::fixed_size_host_memory_resource::fixed_multiple_blocks_allocation allocation;
+  cucascade::memory::lifetime_domain* domain{nullptr};
+
+  borrowed_staging_owner(
+    cucascade::memory::fixed_size_host_memory_resource::fixed_multiple_blocks_allocation alloc,
+    cucascade::memory::lifetime_domain* dom) noexcept
+    : allocation(std::move(alloc)), domain(dom)
+  {
+    if (domain != nullptr) { domain->acquire_borrow(); }
+  }
+
+  ~borrowed_staging_owner() noexcept
+  {
+    allocation.reset();
+    if (domain != nullptr) { domain->release_borrow(); }
+  }
+
+  borrowed_staging_owner(borrowed_staging_owner const&)            = delete;
+  borrowed_staging_owner& operator=(borrowed_staging_owner const&) = delete;
+};
+
+/// Read-only local or remote io_object backed directly by @c kx::IoObject.
+class kvikio_io_object final : public io_object {
+ public:
+  kvikio_io_object(std::string path, kx::IoObject handle, ioctx const* owner, bool is_remote);
+
+  [[nodiscard]] std::string const& raw_file_cache_id() const noexcept override { return _cache_id; }
+  [[nodiscard]] std::string const& object_path() const noexcept override { return _path; }
+  [[nodiscard]] std::size_t size() const noexcept override { return _size; }
+  [[nodiscard]] bool writable() const noexcept override { return false; }
+
+  [[nodiscard]] std::string_view validation_tag() const noexcept override
+  {
+    if (_is_remote) { return _etag; }
+    return _has_strong_identity ? std::string_view{_identity.version} : std::string_view{};
+  }
+  [[nodiscard]] bool validation_tag_is_strong() const noexcept override
+  {
+    return _has_strong_identity;
+  }
+
+  [[nodiscard]] object_identity identity() const override
+  {
+    if (!_is_remote && _has_strong_identity) { return _identity; }
+    return io_object::identity();
+  }
+
+  [[nodiscard]] bool host_read_is_local(std::size_t offset, std::size_t size) const noexcept override
+  {
+    return _handle.host_read_is_local(offset, size);
+  }
+
+  [[nodiscard]] std::size_t retained_bytes() const noexcept override
+  {
+    return _handle.retained_bytes();
+  }
+
+  [[nodiscard]] kx::IoObject const& handle() const noexcept { return _handle; }
+
+  [[nodiscard]] bool owned_by(ioctx const& ctx) const noexcept
+  {
+    auto const owner = ctx.weak_from_this();
+    return !owner.owner_before(_owner) && !_owner.owner_before(owner);
+  }
+
+ private:
+  std::string _path;
+  std::string _cache_id;
+  kx::IoObject _handle;
+  std::size_t _size{0};
+  std::weak_ptr<ioctx const> _owner;
+  bool _is_remote{false};
+  std::string _etag;
+  object_identity _identity{};
+  bool _has_strong_identity{false};
+};
+
+/// Verify @p object is a @c kvikio_io_object opened by @p expected_owner.
+[[nodiscard]] kvikio_io_object const& as_kvikio_object(io_object const& object,
+                                                       ioctx const* expected_owner,
+                                                       char const* caller_tag);
+
+/// Complete any unsubmitted slice callbacks with `success = false`.
+void fail_unsubmitted_slices(std::vector<prepared_io_slice>& pending) noexcept;
+
+/// Shared synchronous host read through @p kx_ctx.
+/// Caller has already verified lifecycle state and obtained a live @p kx_ctx.
+[[nodiscard]] std::size_t run_host_read(ioctx const& owner,
+                                        std::shared_ptr<kx::IoContext> const& kx_ctx,
+                                        std::atomic<bool> const& closed,
+                                        io_object const& obj,
+                                        std::size_t offset,
+                                        std::size_t size,
+                                        std::uint8_t* dst,
+                                        char const* caller_tag);
+
+/// Shared asynchronous mixed host/device/cache-chunk read through @p kx_ctx.
+[[nodiscard]] exec::semi_future<std::size_t> submit_mixed_readv(
+  ioctx& owner,
+  std::shared_ptr<kx::IoContext> kx_ctx,
+  submission_tracker::scope&& submission,
+  std::atomic<bool> const& closed,
+  std::size_t staging_block_size,
+  bool has_device_staging,
+  io_object const& obj,
+  std::vector<prepared_io_slice>&& input_slices,
+  char const* caller_tag) noexcept;
+
+/// Shared counter for deferred destruction telemetry (used by test_hooks).
+void record_deferred_destroy() noexcept;
+[[nodiscard]] std::uint64_t deferred_destroy_count() noexcept;
+void reset_deferred_destroy_count() noexcept;
+
+}  // namespace cucascade::io::detail::kvikio_adapter
+
+#pragma GCC visibility pop

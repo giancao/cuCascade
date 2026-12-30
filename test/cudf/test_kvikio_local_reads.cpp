@@ -53,7 +53,7 @@
 
 using cucascade::io::datasource;
 using cucascade::io::io_attribution_role;
-using cucascade::io::local_read_provider_type;
+using cucascade::io::io_provider_type;
 using cucascade::test::advise;
 using cucascade::test::identity_cache_config;
 
@@ -128,14 +128,14 @@ portable_identity_memory(double host_reservation_fraction = 1.0,
 }
 
 struct kvikio_factory_fixture {
-  explicit kvikio_factory_fixture(
-    bool with_cache, local_read_provider_type provider = local_read_provider_type::kvikio)
+  explicit kvikio_factory_fixture(bool with_cache,
+                                  io_provider_type provider = io_provider_type::kvikio)
     : memory(portable_identity_memory())
   {
     cucascade::io::io_config config;
-    config.local_read_provider = provider;
-    config.uring_n_reactors    = 2;
-    context                    = cucascade::io::make_uring_ioctx_factory(*memory)(config);
+    config.provider         = provider;
+    config.uring_n_reactors = 2;
+    context                 = cucascade::io::make_uring_ioctx_factory(*memory)(config);
     REQUIRE(context != nullptr);
     context->start();
     if (with_cache) {
@@ -164,7 +164,7 @@ TEST_CASE("kvikio local provider serves both host and device reads via factory (
 {
   constexpr std::size_t bytes = (3UL << 20) + 123;
   scratch_file const file{bytes};
-  kvikio_factory_fixture fixture{/*with_cache=*/false, local_read_provider_type::kvikio};
+  kvikio_factory_fixture fixture{/*with_cache=*/false, io_provider_type::kvikio};
   auto& context = *fixture.context;
   CHECK(context.attribution_role() == io_attribution_role::scan_kvikio);
 
@@ -193,7 +193,7 @@ TEST_CASE("kvikio local provider serves both host and device reads via factory (
 TEST_CASE("kvikio local provider dual-target fs_cache fill, reuse, and identity invalidation",
           "[kvikio][uring][cache][cudf]")
 {
-  kvikio_factory_fixture fixture{/*with_cache=*/true, local_read_provider_type::kvikio};
+  kvikio_factory_fixture fixture{/*with_cache=*/true, io_provider_type::kvikio};
   auto& cache      = *fixture.context->cache();
   auto const chunk = cache.chunk_size();
   // Span > 2 chunks with unaligned head & tail to exercise merged multi-chunk dual-target
@@ -303,7 +303,7 @@ TEST_CASE("mixed hit and miss count one failed cache copy even if the backend su
 TEST_CASE("kvikio local provider file truncated after open fails cache fill cleanly",
           "[kvikio][uring][cache][cudf]")
 {
-  auto fixture = std::make_unique<kvikio_factory_fixture>(true, local_read_provider_type::kvikio);
+  auto fixture     = std::make_unique<kvikio_factory_fixture>(true, io_provider_type::kvikio);
   auto const chunk = fixture->context->cache()->chunk_size();
   auto const bytes = 2 * chunk;
   scratch_file const file{bytes};
@@ -335,7 +335,7 @@ TEST_CASE("native dual-target telemetry symmetry and DISK spill isolation alongs
 {
   // A-P2-2: native provider also counts dual_target_strict_subrange_slices symmetrically.
   {
-    kvikio_factory_fixture native_fix{/*with_cache=*/true, local_read_provider_type::native};
+    kvikio_factory_fixture native_fix{/*with_cache=*/true, io_provider_type::native};
     auto const chunk = native_fix.context->cache()->chunk_size();
     auto const bytes = 2 * chunk + 12345;
     scratch_file const file{bytes};
@@ -364,7 +364,7 @@ TEST_CASE("native dual-target telemetry symmetry and DISK spill isolation alongs
   // B-P2-5 & A-P1-5: DISK spill context stays native writable uring_ioctx with disk_spill role
   // and attributes host_read_uncached alongside a kvikio scan context.
   {
-    kvikio_factory_fixture kv_fix{/*with_cache=*/false, local_read_provider_type::kvikio};
+    kvikio_factory_fixture kv_fix{/*with_cache=*/false, io_provider_type::kvikio};
     auto disk_ctx = cucascade::make_disk_io_context();
     REQUIRE(disk_ctx != nullptr);
     CHECK(disk_ctx->supports_write());
@@ -390,8 +390,8 @@ TEST_CASE("fs_cache default streams hold pins and future until event completion 
           "[kvikio][uring][cache][cudf]")
 {
   using namespace std::chrono_literals;
-  auto fixture = std::make_unique<kvikio_factory_fixture>(true, local_read_provider_type::kvikio);
-  auto& cache  = *fixture->context->cache();
+  auto fixture     = std::make_unique<kvikio_factory_fixture>(true, io_provider_type::kvikio);
+  auto& cache      = *fixture->context->cache();
   auto const chunk = cache.chunk_size();
   scratch_file const file{chunk};
   auto obj = fixture->context->open_io_object(file.path());

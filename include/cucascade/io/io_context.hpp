@@ -23,15 +23,19 @@
 #include <cucascade/io/cache/config.hpp>
 #include <cucascade/io/cache/metadata_store.hpp>
 #include <cucascade/io/io_attribution.hpp>
+#include <cucascade/io/rest/footer_types.hpp>
+#include <cucascade/io/rest/s3/list_parser.hpp>
 #include <cucascade/io/types.hpp>
 #include <cucascade/io/uri_parser.hpp>
 
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -625,7 +629,50 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   /// Total pinned host staging bytes owned/borrowed by this context (0 if unreported).
   [[nodiscard]] virtual std::size_t host_staging_bytes() const noexcept { return 0; }
 
+  // -- Object-store control plane ----------------------------------------------
+  //
+  // Optional control-plane hooks implemented by object-store backends
+  // (@c rest::rest_ioctx and @c rest::kvikio_rest_ioctx).  Default
+  // implementations throw @c not_implemented_error so callers can dispatch
+  // polymorphically through @c ioctx without downcasting.
+
+  /// Stream a bucket's S3 ListObjectsV2 pages under @p prefix to @p sink.
+  virtual void list_objects_paged(
+    std::string_view bucket,
+    std::string_view prefix,
+    std::size_t page_size,
+    std::function<bool(rest::s3::list_objects_v2_page const&)> const& sink,
+    std::optional<std::size_t> max_scanned = std::nullopt);
+
+  /// Collect all S3 ListObjectsV2 entries under @p prefix in document order.
+  [[nodiscard]] virtual std::vector<rest::s3::list_entry> list_objects(
+    std::string_view bucket,
+    std::string_view prefix,
+    std::size_t page_size               = 1000,
+    std::optional<std::size_t> max_keys = std::nullopt);
+
+  /// Configured match cap for S3 listing / glob resolution.
+  [[nodiscard]] virtual std::size_t list_max_matches() const;
+
+  /// Concurrently probe footers for @p paths and stream outcomes serially to
+  /// @p on_result on the calling thread.
+  virtual void resolve_footer_objects(
+    std::span<std::string const> paths,
+    std::function<void(rest::footer_resolve_result)> const& on_result,
+    std::stop_token stop = {});
+
+  /// Live / high-water bytes reserved from the footer-resolve stash budget.
+  [[nodiscard]] virtual std::size_t footer_stash_reserved_bytes() const noexcept { return 0; }
+  [[nodiscard]] virtual std::size_t footer_stash_reserved_peak_bytes() const noexcept { return 0; }
+
  protected:
+  /// Optional backend admission check run on cache-hit fast paths that bypass
+  /// @c *_io hooks.  Throw to reject @p obj or a closed context.
+  virtual void validate_read_admission(io_object const& /*obj*/) const {}
+
+  /// Whether @ref host_read_io records its own failure attribution before
+  /// rethrowing (avoids double-counting in @ref host_read_uncached).
+  [[nodiscard]] virtual bool host_read_io_records_failure() const noexcept { return false; }
   /// Backend hook: open native handles / resolve metadata for @p path and
   /// return a populated io_object.  Invoked by @c open_datasource; not part of
   /// the public surface (callers receive a ready @c datasource).  Throws

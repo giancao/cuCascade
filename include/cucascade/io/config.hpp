@@ -41,18 +41,18 @@ enum class io_backend {
   cufile,
 };
 
-/// Local read-path provider selected when @c io_config::backend == @ref io_backend::native.
-enum class local_read_provider_type : std::uint8_t {
-  /// cuCascade's native @c uring_ioctx.
+/// IO provider selected when @c io_config::backend == @ref io_backend::native.
+enum class io_provider_type : std::uint8_t {
+  /// cuCascade's native reactors (@c uring_ioctx + @c rest_ioctx).
   native,
-  /// KvikIO-backed standalone read-only @c kvikio_local_ioctx (requires
-  /// @c CUCASCADE_ENABLE_KVIKIO_LOCAL_READS=ON at build time).
+  /// KvikIO-backed read-only io_uring contexts (@c kvikio_local_ioctx +
+  /// @c kvikio_rest_ioctx; requires @c CUCASCADE_ENABLE_KVIKIO=ON at build time).
   kvikio,
 };
 
-/// Whether this cuCascade build includes @c kvikio_local_ioctx
-/// (@c CUCASCADE_ENABLE_KVIKIO_LOCAL_READS).
-[[nodiscard]] bool kvikio_local_reads_available() noexcept;
+/// Whether this cuCascade build includes the KvikIO-backed io_uring contexts
+/// (@c CUCASCADE_ENABLE_KVIKIO).
+[[nodiscard]] bool kvikio_available() noexcept;
 
 /**
  * @brief Top-level configuration for the cucascade::io datasource layer.
@@ -81,10 +81,11 @@ struct io_config {
   /// IO backend that serves managed reads.
   io_backend backend{io_backend::native};
 
-  /// Provider used for local managed reads when @c backend == @ref io_backend::native.
-  /// DISK spill contexts (@c make_disk_io_context) always use native @c uring_ioctx /
+  /// Provider used for managed local and object-store reads when
+  /// @c backend == @ref io_backend::native.  DISK spill contexts
+  /// (@c make_disk_io_context) always use native @c uring_ioctx /
   /// @c cufile_ioctx and never consult this field.
-  local_read_provider_type local_read_provider{local_read_provider_type::native};
+  io_provider_type provider{io_provider_type::native};
 
   /// Number of uring reactor worker threads for the local-disk IO path.  When the
   /// reservation manager has GPU spaces, @c make_uring_ioctx_factory spreads them over the

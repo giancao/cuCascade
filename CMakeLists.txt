@@ -43,8 +43,8 @@ option(
   ON)
 
 option(
-  CUCASCADE_ENABLE_KVIKIO_LOCAL_READS
-  "Enable KvikIO-backed local read-only io_uring context (kvikio submodule, a private static build)"
+  CUCASCADE_ENABLE_KVIKIO
+  "Enable KvikIO-backed local and HTTP/S3 read-only io_uring contexts (kvikio submodule, a private static build)"
   ON)
 
 option(
@@ -223,7 +223,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY)
     # layer's AES-GCM and key schedule) and SigV4's HMAC / SHA-256.
     find_package(OpenSSL REQUIRED)
 
-    if(CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
+    if(CUCASCADE_ENABLE_KVIKIO)
       include(cmake/kvikio_private.cmake)
     endif()
 
@@ -503,9 +503,9 @@ if(CUCASCADE_BUILD_IO)
     cucascade_io_objects PROPERTIES CXX_EXTENSIONS OFF POSITION_INDEPENDENT_CODE
                                                        ON)
 
-  if(CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
+  if(CUCASCADE_ENABLE_KVIKIO)
     target_compile_definitions(cucascade_io_objects
-                               PRIVATE CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
+                               PRIVATE CUCASCADE_ENABLE_KVIKIO)
     target_link_libraries(cucascade_io_objects
                           PRIVATE rapids_logger::rapids_logger)
     # KvikIO's headers are installed by its build.
@@ -611,7 +611,7 @@ if(CUCASCADE_BUILD_STATIC_LIBS)
       target_link_libraries(
         cucascade_io_static PUBLIC ${CUCASCADE_IO_LINK_LIBS} cucascade_static
                                    cucascade_io_thirdparty)
-      if(CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
+      if(CUCASCADE_ENABLE_KVIKIO)
         # The private KvikIO archive goes into the final link of the consumer,
         # keeping its symbols out of a shared library it builds. When installed,
         # the archive ships alongside libcucascade_io.a as libcucascade_kvikio.a
@@ -622,6 +622,8 @@ if(CUCASCADE_BUILD_STATIC_LIBS)
             $<BUILD_INTERFACE:cucascade_kvikio>
             $<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${CMAKE_INSTALL_LIBDIR}/libcucascade_kvikio.a>
             $<INSTALL_INTERFACE:PkgConfig::LIBURING>
+            $<INSTALL_INTERFACE:OpenSSL::SSL>
+            $<INSTALL_INTERFACE:OpenSSL::Crypto>
             $<INSTALL_INTERFACE:rapids_logger::rapids_logger>
             $<INSTALL_INTERFACE:Threads::Threads>
             $<INSTALL_INTERFACE:${CMAKE_DL_LIBS}>)
@@ -711,7 +713,7 @@ if(CUCASCADE_BUILD_SHARED_LIBS)
       target_link_libraries(
         cucascade_io_shared PUBLIC ${CUCASCADE_IO_LINK_LIBS} cucascade_shared
                                    cucascade_io_thirdparty)
-      if(CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
+      if(CUCASCADE_ENABLE_KVIKIO)
         target_link_libraries(cucascade_io_shared
                               PRIVATE $<BUILD_INTERFACE:cucascade_kvikio>)
         target_link_options(cucascade_io_shared PRIVATE
@@ -873,7 +875,7 @@ install(
 if(CUCASCADE_BUILD_STATIC_LIBS
    AND CUCASCADE_BUILD_IO
    AND NOT CUCASCADE_TOPOLOGY_ONLY
-   AND CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
+   AND CUCASCADE_ENABLE_KVIKIO)
   install(
     FILES "${CUCASCADE_KVIKIO_ARCHIVE}"
     DESTINATION "${CMAKE_INSTALL_LIBDIR}"

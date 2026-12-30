@@ -160,11 +160,10 @@ class kvikio_local_ioctx final : public ioctx {
 
  protected:
   std::shared_ptr<io_object> create_io_object(std::string path) override;
+  void validate_read_admission(io_object const& obj) const override;
+  [[nodiscard]] bool host_read_io_records_failure() const noexcept override { return true; }
 
  private:
-  friend class cucascade::io::ioctx;
-  void validate_read(io_object const& obj) const;
-
   struct impl;
 
   struct destroy_node : cucascade::memory::deferred_destroy_node {

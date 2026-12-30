@@ -24,9 +24,6 @@
 #include <cucascade/io/io_errors.hpp>
 #include <cucascade/io/templated_ioctx.hpp>
 #include <cucascade/io/types.hpp>
-#ifdef CUCASCADE_ENABLE_KVIKIO_LOCAL_READS
-#include <cucascade/io/uring/kvikio_local_ioctx.hpp>
-#endif
 #include <cucascade/log/logging.hpp>
 #include <cucascade/memory/stream_pool.hpp>
 
@@ -257,21 +254,46 @@ std::shared_ptr<io_object> ioctx::create_io_object(std::string path, std::uint64
   return create_io_object(std::move(path));
 }
 
+void ioctx::list_objects_paged(
+  std::string_view /*bucket*/,
+  std::string_view /*prefix*/,
+  std::size_t /*page_size*/,
+  std::function<bool(rest::s3::list_objects_v2_page const&)> const& /*sink*/,
+  std::optional<std::size_t> /*max_scanned*/)
+{
+  throw not_implemented_error("ioctx: list_objects_paged");
+}
+
+std::vector<rest::s3::list_entry> ioctx::list_objects(std::string_view /*bucket*/,
+                                                      std::string_view /*prefix*/,
+                                                      std::size_t /*page_size*/,
+                                                      std::optional<std::size_t> /*max_keys*/)
+{
+  throw not_implemented_error("ioctx: list_objects");
+}
+
+std::size_t ioctx::list_max_matches() const
+{
+  throw not_implemented_error("ioctx: list_max_matches");
+}
+
+void ioctx::resolve_footer_objects(
+  std::span<std::string const> /*paths*/,
+  std::function<void(rest::footer_resolve_result)> const& /*on_result*/,
+  std::stop_token /*stop*/)
+{
+  throw not_implemented_error("ioctx: resolve_footer_objects");
+}
+
 std::exception_ptr ioctx::read_admission_error(io_object const& obj) const noexcept
 {
-#ifdef CUCASCADE_ENABLE_KVIKIO_LOCAL_READS
-  if (auto const* ctx = dynamic_cast<uring::kvikio_local_ioctx const*>(this)) {
-    try {
-      ctx->validate_read(obj);
-    } catch (...) {
-      auto error = std::current_exception();
-      io_attribution_commit{_attribution, _attribution_role}.commit_failure(error);
-      return error;
-    }
+  try {
+    validate_read_admission(obj);
+  } catch (...) {
+    auto error = std::current_exception();
+    io_attribution_commit{_attribution, _attribution_role}.commit_failure(error);
+    return error;
   }
-#else
-  std::ignore = obj;
-#endif
   return {};
 }
 
@@ -297,10 +319,7 @@ size_t ioctx::host_read_uncached(const io_object& obj, size_t offset, size_t siz
     }
     return n;
   } catch (...) {
-#ifdef CUCASCADE_ENABLE_KVIKIO_LOCAL_READS
-    // Direct KvikIO host_read_io callers also observe and count rejection.
-    if (dynamic_cast<uring::kvikio_local_ioctx const*>(this) != nullptr) { throw; }
-#endif
+    if (host_read_io_records_failure()) { throw; }
     io_attribution_commit{_attribution, _attribution_role}.commit_failure(std::current_exception());
     throw;
   }

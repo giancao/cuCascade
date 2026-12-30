@@ -86,6 +86,7 @@ void config::validate() const
   if (footer_probe_bytes > 1024 * mib) { invalid("footer_probe_bytes", "must be <= 1 GiB"); }
   if (list_max_matches == 0) { invalid("list_max_matches", "must be > 0"); }
   if (list_max_scanned == 0) { invalid("list_max_scanned", "must be > 0"); }
+  if (staging_budget_bytes == 0) { invalid("staging_budget_bytes", "must be > 0"); }
   auto const ktls = tls.ktls;
   if (ktls != tls::ktls_mode::prefer && ktls != tls::ktls_mode::require &&
       ktls != tls::ktls_mode::disable) {

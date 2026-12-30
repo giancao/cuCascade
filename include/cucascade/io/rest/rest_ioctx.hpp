@@ -102,7 +102,7 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
                           std::string_view prefix,
                           std::size_t page_size,
                           std::function<bool(s3::list_objects_v2_page const&)> const& sink,
-                          std::optional<std::size_t> max_scanned = std::nullopt);
+                          std::optional<std::size_t> max_scanned = std::nullopt) override;
 
   /// Whole-listing convenience over @c list_objects_paged: every object under
   /// @p prefix, in document order, with sizes.  Throws (never truncates) when
@@ -112,13 +112,13 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
     std::string_view bucket,
     std::string_view prefix,
     std::size_t page_size               = 1000,
-    std::optional<std::size_t> max_keys = std::nullopt);
+    std::optional<std::size_t> max_keys = std::nullopt) override;
 
   /// The configured matched cap (@c config.list_max_matches) — exposed so a
   /// glob layer one level up can bound its match set without a reactor handle.
   /// Falls back to the built-in default when the pool is empty (never in
   /// practice).
-  [[nodiscard]] std::size_t list_max_matches() const;
+  [[nodiscard]] std::size_t list_max_matches() const override;
 
   /// Resolve many objects' footers concurrently.  Per-entry semantics are
   /// IDENTICAL to @c open_io_object(path, parquet_footer_probe): one verified
@@ -152,13 +152,13 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
   /// exit path.  This ioctx must outlive the call.
   void resolve_footer_objects(std::span<std::string const> paths,
                               std::function<void(footer_resolve_result)> const& on_result,
-                              std::stop_token stop = {});
+                              std::stop_token stop = {}) override;
 
   /// Live / high-water bytes reserved from the footer-resolve stash budget.
   /// Both are 0 when the batched footer API is disabled or has never run on
   /// this ioctx.  Safe to call while the pool is running.
-  [[nodiscard]] std::size_t footer_stash_reserved_bytes() const noexcept;
-  [[nodiscard]] std::size_t footer_stash_reserved_peak_bytes() const noexcept;
+  [[nodiscard]] std::size_t footer_stash_reserved_bytes() const noexcept override;
+  [[nodiscard]] std::size_t footer_stash_reserved_peak_bytes() const noexcept override;
 
   /// Open every reactor's connection pool against @p bucket_url's bucket, so the
   /// query's first reads find pooled connections instead of paying TCP+TLS on
