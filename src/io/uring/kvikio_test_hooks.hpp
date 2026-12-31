@@ -18,8 +18,13 @@
 #pragma once
 
 #include <cstdint>
+#include <exception>
 
 namespace cucascade::io::uring::test_hooks {
+
+// Build the upstream diagnostic before arming allocation faults.
+[[nodiscard]] std::exception_ptr illegal_address_exception();
+[[nodiscard]] std::exception_ptr translate_exception(std::exception_ptr error) noexcept;
 
 /// Number of times @c kvikio_local_ioctx deferred destruction to its
 /// @c lifetime_domain reaper thread because the final reference dropped inside

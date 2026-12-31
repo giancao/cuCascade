@@ -16,7 +16,11 @@
  * limitations under the License.
  */
 
+#include "io/detail/io_event.hpp"
+#include "utils/allocation_counter.hpp"
+#include "utils/child_test_runner.hpp"
 #include "utils/hardware_requirements.hpp"
+#include "utils/sender_test_helpers.hpp"
 
 #include <cucascade/error.hpp>
 #include <cucascade/io/cufile/config.hpp>
@@ -45,6 +49,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -369,15 +374,15 @@ class fresh_arenas {
   fresh_arenas& operator=(fresh_arenas const&) = delete;
 };
 
-/// Whether @p future resolves within @p limit.
-[[nodiscard]] bool ready_within(cucascade::exec::semi_future<std::size_t> const& future,
+/// Whether @p op resolves within @p limit.
+[[nodiscard]] bool ready_within(cucascade::test::started_sender<std::size_t> const& op,
                                 std::chrono::milliseconds limit)
 {
   auto const deadline = std::chrono::steady_clock::now() + limit;
-  while (!future.is_ready() && std::chrono::steady_clock::now() < deadline) {
+  while (!op.is_done() && std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(1ms);
   }
-  return future.is_ready();
+  return op.is_done();
 }
 
 std::atomic<bool> stream_held{false};
@@ -508,9 +513,10 @@ TEST_CASE("cufile device reads deliver the file's bytes", "[io][cufile][gpu]")
   }));
   CAPTURE(file_bytes, offset, size);
   device_bytes destination(size);
-  CHECK(started.context
-          .device_read_async_io(*object, offset, size, destination.data, destination.stream())
-          .get(30s) == size);
+  CHECK(
+    cucascade::test::sync_wait_for(started.context.device_read_async_io(
+                                     *object, offset, size, destination.data, destination.stream()),
+                                   30s) == size);
   CHECK(destination.download() == sub(expected, offset, size));
 }
 
@@ -538,7 +544,8 @@ TEST_CASE("cufile device reads that lie close together share one cuFile read", "
   for (std::size_t i = 0; i < count; ++i) {
     slices.emplace_back(i * stride, length, destination.data + i * length);
   }
-  CHECK(started.context.device_readv_async_io(*object, slices, destination.stream()).get(30s) ==
+  CHECK(cucascade::test::sync_wait_for(
+          started.context.device_readv_async_io(*object, slices, destination.stream()), 30s) ==
         count * length);
   CHECK(read_calls == (coalesce ? 1 : static_cast<int>(count)));
 
@@ -571,8 +578,9 @@ TEST_CASE("cufile device writes land in the file", "[io][cufile][gpu]")
   CAPTURE(offset, size);
   auto const written = pattern(size, 4);
   device_bytes source(written);
-  CHECK(started.context.device_write_async(*object, offset, size, source.data, source.stream())
-          .get(30s) == size);
+  CHECK(cucascade::test::sync_wait_for(
+          started.context.device_write_async(*object, offset, size, source.data, source.stream()),
+          30s) == size);
 
   if (expected.size() < offset + size) { expected.resize(offset + size, 0); }
   std::copy(written.begin(), written.end(), expected.begin() + static_cast<std::ptrdiff_t>(offset));
@@ -592,7 +600,8 @@ TEST_CASE("a cufile context serves host I/O and mixed writes", "[io][cufile][gpu
   auto const first  = pattern(100000, 5);
   auto const second = pattern(50000, 6);
   CHECK(context.host_write(*object, 0, first.size(), first.data()) == first.size());
-  CHECK(context.host_write_async(*object, first.size(), second.size(), second.data()).get(30s) ==
+  CHECK(cucascade::test::sync_wait_for(
+          context.host_write_async(*object, first.size(), second.size(), second.data()), 30s) ==
         second.size());
 
   // One request with a host and a device source: each goes to the reactor that serves it.
@@ -605,12 +614,12 @@ TEST_CASE("a cufile context serves host I/O and mixed writes", "[io][cufile][gpu
   std::vector<write_slice> device_slices{{fourth_offset, fourth.size(), source.data}};
   auto mixed = context.mixed_writev_async(*object, host_slices, device_slices, source.stream());
   if (registered(*object)) {
-    CHECK(std::move(mixed).get(30s) == third.size() + fourth.size());
+    CHECK(cucascade::test::sync_wait_for(std::move(mixed), 30s) == third.size() + fourth.size());
   } else {
-    CHECK_THROWS_AS(std::move(mixed).get(30s), std::system_error);
+    CHECK_THROWS_AS(cucascade::test::sync_wait_for(std::move(mixed), 30s), std::system_error);
   }
   context.flush(*object);
-  context.flush_async(*object).get(30s);
+  cucascade::test::sync_wait_for(context.flush_async(*object), 30s);
 
   auto expected = first;
   expected.insert(expected.end(), second.begin(), second.end());
@@ -623,7 +632,8 @@ TEST_CASE("a cufile context serves host I/O and mixed writes", "[io][cufile][gpu
   CHECK(context.host_read(*object, 0, read.size(), read.data()) == read.size());
   CHECK(read == expected);
   std::ranges::fill(read, std::uint8_t{0});
-  CHECK(context.host_read_async(*object, 0, read.size(), read.data()).get(30s) == read.size());
+  CHECK(cucascade::test::sync_wait_for(
+          context.host_read_async(*object, 0, read.size(), read.data()), 30s) == read.size());
   CHECK(read == expected);
 }
 
@@ -645,7 +655,7 @@ TEST_CASE("a failing cuFile read is retried, then fails the request", "[io][cufi
   SECTION("a read that fails twice succeeds on its third attempt")
   {
     reads_to_fail = 2;
-    CHECK(read().get(30s) == expected.size());
+    CHECK(cucascade::test::sync_wait_for(read(), 30s) == expected.size());
     CHECK(read_calls == 3);
     CHECK(destination.download() == expected);
   }
@@ -653,7 +663,7 @@ TEST_CASE("a failing cuFile read is retried, then fails the request", "[io][cufi
   {
     reads_to_fail = 100;
     try {
-      read().get(30s);
+      cucascade::test::sync_wait_for(read(), 30s);
       FAIL("the read resolved although cuFileRead failed");
     } catch (std::system_error const& error) {
       CHECK(error.code().value() == EIO);
@@ -661,14 +671,14 @@ TEST_CASE("a failing cuFile read is retried, then fails the request", "[io][cufi
     CHECK(read_calls == 3);
     // The context keeps serving.
     reads_to_fail = 0;
-    CHECK(read().get(30s) == expected.size());
+    CHECK(cucascade::test::sync_wait_for(read(), 30s) == expected.size());
     CHECK(destination.download() == expected);
   }
   SECTION("a read that stops before the end of the file is an error")
   {
     transfer_cap = 64 * KiB;
     try {
-      read().get(30s);
+      cucascade::test::sync_wait_for(read(), 30s);
       FAIL("the read resolved although cuFileRead returned short");
     } catch (std::system_error const& error) {
       CHECK(error.code() == std::errc::io_error);
@@ -690,9 +700,9 @@ TEST_CASE("a short cuFile write continues where it stopped", "[io][cufile][gpu]"
   transfer_cap        = GENERATE(64 * KiB, 64 * KiB + 100);
   auto const expected = pattern(MiB, 10);
   device_bytes source(expected);
-  CHECK(
-    started.context.device_write_async(*object, 0, expected.size(), source.data, source.stream())
-      .get(30s) == expected.size());
+  CHECK(cucascade::test::sync_wait_for(started.context.device_write_async(
+                                         *object, 0, expected.size(), source.data, source.stream()),
+                                       30s) == expected.size());
   CHECK(write_calls == 16);
   CHECK(file.contents() == expected);
 }
@@ -721,9 +731,10 @@ TEST_CASE("a file cuFile cannot register moves its device I/O through host memor
          {0, expected.size()}, {1, 1}, {5000, 2 * MiB + 77}, {expected.size() - 100, 100}}) {
     CAPTURE(offset, size);
     device_bytes destination(size);
-    CHECK(started.context
-            .device_read_async_io(*object, offset, size, destination.data, destination.stream())
-            .get(30s) == size);
+    CHECK(cucascade::test::sync_wait_for(
+            started.context.device_read_async_io(
+              *object, offset, size, destination.data, destination.stream()),
+            30s) == size);
     CHECK(destination.download() == sub(expected, offset, size));
   }
 
@@ -734,9 +745,10 @@ TEST_CASE("a file cuFile cannot register moves its device I/O through host memor
   auto const written = pattern(2 * MiB + 4321, 12);
   device_bytes source(written);
   constexpr std::size_t offset = 2 * MiB + 1234;
-  CHECK(started.context
-          .device_write_async(*writable, offset, written.size(), source.data, source.stream())
-          .get(30s) == written.size());
+  CHECK(cucascade::test::sync_wait_for(
+          started.context.device_write_async(
+            *writable, offset, written.size(), source.data, source.stream()),
+          30s) == written.size());
   expected.resize(offset + written.size());
   std::ranges::copy(written, expected.begin() + static_cast<std::ptrdiff_t>(offset));
   CHECK(file.contents() == expected);
@@ -773,9 +785,10 @@ TEST_CASE("cufile device reads never ask cuFile for bytes past the end of the fi
   for (auto const [offset, size] : ranges) {
     CAPTURE(file_bytes, offset, size);
     device_bytes destination(size);
-    CHECK(started.context
-            .device_read_async_io(*object, offset, size, destination.data, destination.stream())
-            .get(30s) == size);
+    CHECK(cucascade::test::sync_wait_for(
+            started.context.device_read_async_io(
+              *object, offset, size, destination.data, destination.stream()),
+            30s) == size);
     CHECK(destination.download() == sub(expected, offset, size));
   }
   CHECK(reads_past_eof == 0);
@@ -806,9 +819,10 @@ TEST_CASE("cuFile is passed an offset only into a registered buffer", "[io][cufi
   for (std::size_t offset = 0; offset < expected.size(); offset += MiB) {
     auto const size = std::min(MiB, expected.size() - offset);
     device_bytes destination(size);
-    CHECK(started.context
-            .device_read_async_io(*readable, offset, size, destination.data, destination.stream())
-            .get(30s) == size);
+    CHECK(cucascade::test::sync_wait_for(
+            started.context.device_read_async_io(
+              *readable, offset, size, destination.data, destination.stream()),
+            30s) == size);
     CHECK(destination.download() == sub(expected, offset, size));
   }
   // A write cuFile takes in pieces continues from an offset into its slot.
@@ -816,8 +830,9 @@ TEST_CASE("cuFile is passed an offset only into a registered buffer", "[io][cufi
   auto const written = pattern(MiB, 19);
   device_bytes source(written);
   CHECK(
-    started.context.device_write_async(*writable, 0, written.size(), source.data, source.stream())
-      .get(30s) == written.size());
+    cucascade::test::sync_wait_for(started.context.device_write_async(
+                                     *writable, 0, written.size(), source.data, source.stream()),
+                                   30s) == written.size());
   CHECK(sink.contents() == written);
 
   CHECK(misaddressed_transfers == 0);
@@ -910,18 +925,18 @@ TEST_CASE("a later cufile context is not held to an earlier context's arena dept
   hold_reads = true;
   device_bytes first(length);
   device_bytes second(length);
-  auto first_read =
-    started.context.device_read_async_io(*object, 0, length, first.data, first.stream());
-  auto second_read =
-    started.context.device_read_async_io(*object, length, length, second.data, second.stream());
+  auto first_read = cucascade::test::start_sender(
+    started.context.device_read_async_io(*object, 0, length, first.data, first.stream()));
+  auto second_read = cucascade::test::start_sender(
+    started.context.device_read_async_io(*object, length, length, second.data, second.stream()));
   auto const deadline = std::chrono::steady_clock::now() + 10s;
   while (read_calls < 2 && std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(1ms);
   }
   CHECK(read_calls == 2);
   hold_reads = false;
-  CHECK(std::move(first_read).get(30s) == length);
-  CHECK(std::move(second_read).get(30s) == length);
+  CHECK(first_read.wait_get(30s) == length);
+  CHECK(second_read.wait_get(30s) == length);
   CHECK(first.download() == sub(expected, 0, length));
   CHECK(second.download() == sub(expected, length, length));
 }
@@ -1102,12 +1117,12 @@ TEST_CASE("the cufile contexts of a GPU share its arena", "[io][cufile][gpu]")
   if (!registered(*first_object)) { SKIP("file cannot register with cuFile"); }
   device_bytes first_destination(expected.size());
   device_bytes second_destination(expected.size());
-  auto first_read = first.context.device_read_async_io(
-    *first_object, 0, expected.size(), first_destination.data, first_destination.stream());
-  auto second_read = second.context.device_read_async_io(
-    *second_object, 0, expected.size(), second_destination.data, second_destination.stream());
-  CHECK(std::move(first_read).get(30s) == expected.size());
-  CHECK(std::move(second_read).get(30s) == expected.size());
+  auto first_read  = cucascade::test::start_sender(first.context.device_read_async_io(
+    *first_object, 0, expected.size(), first_destination.data, first_destination.stream()));
+  auto second_read = cucascade::test::start_sender(second.context.device_read_async_io(
+    *second_object, 0, expected.size(), second_destination.data, second_destination.stream()));
+  CHECK(first_read.wait_get(30s) == expected.size());
+  CHECK(second_read.wait_get(30s) == expected.size());
   CHECK(first_destination.download() == expected);
   CHECK(second_destination.download() == expected);
 }
@@ -1134,23 +1149,23 @@ TEST_CASE("a read segment keeps its slot until its copies are done, whatever the
   failing_copy_queries failing{cudaErrorLaunchFailure};
   stream_hold hold{first.raw_stream};
 
-  auto first_read =
-    started.context.device_read_async_io(*object, 0, length, first.data, first.stream());
+  auto first_read = cucascade::test::start_sender(
+    started.context.device_read_async_io(*object, 0, length, first.data, first.stream()));
   auto const deadline = std::chrono::steady_clock::now() + 30s;
   while (read_calls == 0 && std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(1ms);
   }
   REQUIRE(read_calls == 1);
-  auto second_read =
-    started.context.device_read_async_io(*object, length, length, second.data, second.stream());
+  auto second_read = cucascade::test::start_sender(
+    started.context.device_read_async_io(*object, length, length, second.data, second.stream()));
   std::this_thread::sleep_for(300ms);
   // Neither the first caller nor the next read may take over what the copy still uses.
-  CHECK_FALSE(first_read.is_ready());
+  CHECK_FALSE(first_read.is_done());
   CHECK(read_calls == 1);
 
   hold.release();
-  CHECK(std::move(first_read).get(30s) == length);
-  CHECK(std::move(second_read).get(30s) == length);
+  CHECK(first_read.wait_get(30s) == length);
+  CHECK(second_read.wait_get(30s) == length);
   CHECK(first.download() == sub(expected, 0, length));
   CHECK(second.download() == sub(expected, length, length));
   CHECK(read_calls == 2);
@@ -1173,17 +1188,17 @@ TEST_CASE("a copy query error holds up no other read", "[io][cufile][gpu]")
   failing_copy_queries failing{cudaErrorLaunchFailure};
   stream_hold hold{slow.raw_stream};
 
-  auto slow_read =
-    started.context.device_read_async_io(*object, 0, length, slow.data, slow.stream());
-  auto ready_read =
-    started.context.device_read_async_io(*object, length, length, ready.data, ready.stream());
+  auto slow_read = cucascade::test::start_sender(
+    started.context.device_read_async_io(*object, 0, length, slow.data, slow.stream()));
+  auto ready_read = cucascade::test::start_sender(
+    started.context.device_read_async_io(*object, length, length, ready.data, ready.stream()));
   // The completion thread does not wait for the held copy to settle the ready one.
   CHECK(ready_within(ready_read, 10s));
-  CHECK_FALSE(slow_read.is_ready());
+  CHECK_FALSE(slow_read.is_done());
 
   hold.release();
-  CHECK(std::move(slow_read).get(30s) == length);
-  CHECK(std::move(ready_read).get(30s) == length);
+  CHECK(slow_read.wait_get(30s) == length);
+  CHECK(ready_read.wait_get(30s) == length);
   CHECK(slow.download() == sub(expected, 0, length));
   CHECK(ready.download() == sub(expected, length, length));
 }
@@ -1210,18 +1225,19 @@ TEST_CASE("a read whose copy stream reports an error stays pending while the con
   device_bytes destination(length);
   auto read = [&] {
     failing_copy_queries failing{cudaErrorLaunchFailure, stream_error};
-    auto pending = started.context.device_read_async_io(
-      *object, 0, length, destination.data, destination.stream());
+    auto pending = cucascade::test::start_sender(started.context.device_read_async_io(
+      *object, 0, length, destination.data, destination.stream()));
     std::this_thread::sleep_for(300ms);
-    CHECK_FALSE(pending.is_ready());
+    CHECK_FALSE(pending.is_done());
     return pending;
   }();
-  CHECK(std::move(read).get(30s) == length);
+  CHECK(read.wait_get(30s) == length);
   CHECK(destination.download() == sub(expected, 0, length));
   // Its slot came back.
   device_bytes next(length);
-  CHECK(started.context.device_read_async_io(*object, length, length, next.data, next.stream())
-          .get(30s) == length);
+  CHECK(cucascade::test::sync_wait_for(
+          started.context.device_read_async_io(*object, length, length, next.data, next.stream()),
+          30s) == length);
 }
 
 TEST_CASE("once the context is out of service a read fails and retires its slot",
@@ -1245,9 +1261,9 @@ TEST_CASE("once the context is out of service a read fails and retires its slot"
     // runs any more, so the read fails -- with that status, for the caller to see.
     failing_copy_queries failing{cudaErrorLaunchFailure, cudaErrorIllegalAddress};
     try {
-      std::ignore =
-        started.context.device_read_async_io(*object, 0, length, failed.data, failed.stream())
-          .get(30s);
+      std::ignore = cucascade::test::sync_wait_for(
+        started.context.device_read_async_io(*object, 0, length, failed.data, failed.stream()),
+        30s);
       FAIL("the read resolved although its context is out of service");
     } catch (cucascade::cuda_status_error const& error) {
       CHECK(error.error_code() == cudaErrorIllegalAddress);
@@ -1262,10 +1278,10 @@ TEST_CASE("once the context is out of service a read fails and retires its slot"
   hold_reads = true;
   device_bytes first(length);
   device_bytes second(length);
-  auto first_read =
-    started.context.device_read_async_io(*object, length, length, first.data, first.stream());
-  auto second_read =
-    started.context.device_read_async_io(*object, 2 * length, length, second.data, second.stream());
+  auto first_read = cucascade::test::start_sender(
+    started.context.device_read_async_io(*object, length, length, first.data, first.stream()));
+  auto second_read    = cucascade::test::start_sender(started.context.device_read_async_io(
+    *object, 2 * length, length, second.data, second.stream()));
   auto const deadline = std::chrono::steady_clock::now() + 10s;
   while (read_calls < 1 && std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(1ms);
@@ -1273,8 +1289,8 @@ TEST_CASE("once the context is out of service a read fails and retires its slot"
   std::this_thread::sleep_for(300ms);
   CHECK(read_calls == 1);
   hold_reads = false;
-  CHECK(std::move(first_read).get(30s) == length);
-  CHECK(std::move(second_read).get(30s) == length);
+  CHECK(first_read.wait_get(30s) == length);
+  CHECK(second_read.wait_get(30s) == length);
   CHECK(first.download() == sub(expected, length, length));
   CHECK(second.download() == sub(expected, 2 * length, length));
 }
@@ -1298,66 +1314,176 @@ TEST_CASE("a GPU whose read slots are all retired fails reads, and a new context
     if (!registered(*object)) { SKIP("file cannot register with cuFile"); }
     {
       failing_copy_queries failing{cudaErrorLaunchFailure, cudaErrorIllegalAddress};
-      CHECK_THROWS(
-        started.context
-          .device_read_async_io(*object, 0, length, destination.data, destination.stream())
-          .get(30s));
+      CHECK_THROWS(cucascade::test::sync_wait_for(
+        started.context.device_read_async_io(
+          *object, 0, length, destination.data, destination.stream()),
+        30s));
     }
     // No slot is left: the next read fails at once instead of waiting for one.
-    CHECK_THROWS_AS(
-      started.context
-        .device_read_async_io(*object, length, length, destination.data, destination.stream())
-        .get(10s),
-      std::system_error);
+    CHECK_THROWS_AS(cucascade::test::sync_wait_for(
+                      started.context.device_read_async_io(
+                        *object, length, length, destination.data, destination.stream()),
+                      10s),
+                    std::system_error);
   }
   // The depleted arena does not cover a new context: it gets an arena of its own.
   auto const before = buffer_registrations.load();
   started_ioctx started{cfg};
   CHECK(buffer_registrations > before);
   auto object = started.context.open_io_object(file.path);
-  CHECK(started.context
-          .device_read_async_io(*object, length, length, destination.data, destination.stream())
-          .get(30s) == length);
+  CHECK(cucascade::test::sync_wait_for(
+          started.context.device_read_async_io(
+            *object, length, length, destination.data, destination.stream()),
+          30s) == length);
   CHECK(destination.download() == sub(expected, length, length));
 }
 
 TEST_CASE("a cufile context shuts down while another context of its GPU holds every slot",
-          "[io][cufile][gpu]")
+          "[io][cufile][gpu][stop][oom]")
 {
   if (!cufile_usable()) { SKIP("requires a CUDA device and a cuFile driver"); }
-  constexpr std::size_t length = 64 * KiB;
-  auto const expected          = pattern(2 * length, 25);
+  if (cucascade::test::run_in_child("CUCASCADE_CUFILE_QUEUE_CHILD", 90s)) { return; }
+  constexpr std::size_t length   = 4 * KiB;
+  constexpr std::size_t segments = 32;
+  auto const expected            = pattern(2 * segments * length, 25);
   scratch_file file{expected};
+  substituted_api api;
   fresh_arenas fresh;
   auto cfg                = small_config();
   cfg.lanes               = 1;
   cfg.read_slots_per_lane = 1;  // one read slot, shared by both contexts
+  cfg.coalesce_gap_bytes  = 0;
   started_ioctx holder{cfg};
   cufile_ioctx waiter{cfg};
   waiter.start();
   auto holder_object = holder.context.open_io_object(file.path);
   auto waiter_object = waiter.open_io_object(file.path);
-  if (!registered(*holder_object)) { SKIP("file cannot register with cuFile"); }
+  if (!registered(*holder_object) || !registered(*waiter_object)) {
+    SKIP("file cannot register with cuFile");
+  }
+  auto reactors = waiter.next_reactor(dynamic_cast<cufile_io_object const&>(*waiter_object),
+                                      1,
+                                      cufile_ioctx::io_op_type::device_async,
+                                      0);
+  REQUIRE(reactors.size() == 1);
+  auto& reactor = *reactors.front();
   device_bytes held(length);
   device_bytes waiting(length);
+  device_bytes queued(segments * length);
+  cucascade::test::started_op<std::size_t> held_read, waiting_read, high;
   stream_hold hold{held.raw_stream};
 
-  // The holder's copy keeps the only slot until its caller's stream is released.
-  auto held_read =
-    holder.context.device_read_async_io(*holder_object, 0, length, held.data, held.stream());
-  std::this_thread::sleep_for(200ms);
-  auto waiting_read =
-    waiter.device_read_async_io(*waiter_object, length, length, waiting.data, waiting.stream());
-  std::this_thread::sleep_for(200ms);
+  // The holder owns the slot as soon as it enters cuFileRead. The gate prevents
+  // the completion thread from returning that slot until this test releases it.
+  held_read = cucascade::test::start_sender(
+    holder.context.device_read_async_io(*holder_object, 0, length, held.data, held.stream()));
+  auto const deadline = std::chrono::steady_clock::now() + 10s;
+  while (read_calls == 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  REQUIRE(read_calls == 1);
+  waiting_read = cucascade::test::start_sender(
+    waiter.device_read_async_io(*waiter_object, length, length, waiting.data, waiting.stream()));
+  while (reactor.queued_bytes() != 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  REQUIRE(reactor.queued_bytes() == 0);
+  REQUIRE_FALSE(waiting_read.wait_for(20ms));
 
-  // The waiter's lane gives up its wait for the slot, so shutting the waiter down returns.
-  auto stopped        = std::async(std::launch::async, [&waiter] { waiter.shutdown(); });
-  bool const returned = stopped.wait_for(10s) == std::future_status::ready;
-  CHECK(returned);
+  SECTION("shutdown wakes the lane while the slot remains held")
+  {
+    waiter.shutdown();
+    CHECK_THROWS(waiting_read.wait_get(5s));
+    CHECK_FALSE(held_read.is_done());
+  }
+
+  SECTION("stop while waiting gives the slot back without another cuFileRead")
+  {
+    waiting_read.request_stop();
+    CHECK_FALSE(waiting_read.wait_for(20ms));
+    hold.release();
+    REQUIRE(waiting_read.outcome_for(10s).is_stopped());
+    CHECK(read_calls == 1);
+    CHECK(waiting.download() == std::vector<std::uint8_t>(length, 0xee));
+    CHECK(
+      cucascade::test::sync_wait_for(
+        waiter.device_read_async_io(*waiter_object, length, length, waiting.data, waiting.stream()),
+        10s) == length);
+    CHECK(waiting.download() == sub(expected, length, length));
+    CHECK(read_calls == 2);
+  }
+
+  SECTION("OOM during low queue growth and shutdown with both priorities pending")
+  {
+    // Keep the only lane waiting on the holder so every published prefix is observable.
+    auto enqueue_low = [&](std::size_t fail_from) {
+      std::vector<cucascade::io::prepared_io_slice> slices;
+      for (std::size_t i = 0; i < segments; ++i) {
+        slices.emplace_back(
+          cucascade::io::range{2 * i * length, length},
+          cucascade::io::device_buffer{queued.data + i * length, queued.stream(), 0});
+        slices.back().priority = io_priority::low;
+      }
+      auto request = cucascade::io::grouped_io_request::create(waiter_object, std::move(slices));
+      auto coordinator     = request->coordinator;
+      std::size_t failures = 0;
+      {
+        cucascade::test::scoped_allocation_counter counter;
+        counter.fail_from(fail_from);
+        reactor.enqueue(std::move(request));
+        failures = counter.failed();
+      }
+      REQUIRE(failures != 0);
+      return coordinator;
+    };
+
+    // Walk the actual plan allocations up to the first deque expansion. The
+    // unqueued suffix must already have failed, the prefix must still have credits.
+    std::shared_ptr<cucascade::io::grouped_coordinator> prefix;
+    std::size_t growth = 1;
+    for (; growth <= 128; ++growth) {
+      auto group = enqueue_low(growth);
+      if (group->tasks_remaining() != 0) {
+        prefix = std::move(group);
+        break;
+      }
+      CHECK(reactor.queued_bytes() == 0);
+      CHECK_THROWS_AS(group->get_future().get(5s), std::bad_alloc);
+    }
+    REQUIRE(prefix != nullptr);
+    CAPTURE(growth, prefix->tasks_remaining());
+    REQUIRE(prefix->tasks_remaining() < segments);
+    REQUIRE(prefix->has_error());
+    auto const prefix_bytes = prefix->tasks_remaining() * length;
+    CHECK(reactor.queued_bytes() == prefix_bytes);
+    auto partial = prefix->get_future();
+
+    // The failed expansion left the queue at its growth boundary. The same
+    // allocation now fails before the first segment of the next request.
+    auto rejected = enqueue_low(growth);
+    REQUIRE(rejected->tasks_remaining() == 0);
+    CHECK_THROWS_AS(rejected->get_future().get(5s), std::bad_alloc);
+    CHECK(reactor.queued_bytes() == prefix_bytes);
+
+    high = cucascade::test::start_sender(waiter.device_read_async_io(
+      *waiter_object, 0, length, waiting.data, waiting.stream(), io_priority::high));
+    REQUIRE(reactor.queued_bytes() == prefix_bytes + length);
+    high.request_stop();
+    {
+      cucascade::test::scoped_allocation_counter counter;
+      counter.fail_from(1);
+      waiter.shutdown();
+    }
+    CHECK(reactor.queued_bytes() == 0);
+    CHECK(prefix->tasks_remaining() == 0);
+    CHECK_THROWS_AS(std::move(partial).get(5s), std::bad_alloc);
+    CHECK(high.outcome_for(5s).is_stopped());
+    CHECK_THROWS(waiting_read.wait_get(5s));
+    CHECK(read_calls == 1);
+  }
+
   hold.release();
-  stopped.get();
-  CHECK_THROWS(std::move(waiting_read).get(30s));
-  CHECK(std::move(held_read).get(30s) == length);
+  CHECK(held_read.wait_get(10s) == length);
   CHECK(held.download() == sub(expected, 0, length));
 }
 
@@ -1379,22 +1505,22 @@ TEST_CASE("a copy waiting for its caller does not hold up another caller's read"
   device_bytes next(length);
   stream_hold hold{slow.raw_stream};
 
-  auto slow_read =
-    started.context.device_read_async_io(*object, 0, length, slow.data, slow.stream());
-  auto ready_read =
-    started.context.device_read_async_io(*object, length, length, ready.data, ready.stream());
-  auto next_read =
-    started.context.device_read_async_io(*object, 2 * length, length, next.data, next.stream());
+  auto slow_read = cucascade::test::start_sender(
+    started.context.device_read_async_io(*object, 0, length, slow.data, slow.stream()));
+  auto ready_read = cucascade::test::start_sender(
+    started.context.device_read_async_io(*object, length, length, ready.data, ready.stream()));
+  auto next_read = cucascade::test::start_sender(
+    started.context.device_read_async_io(*object, 2 * length, length, next.data, next.stream()));
   // The second read's copy does not queue behind the first one's, so its slot comes back for
   // the third read while the first caller's stream is still busy.
   CHECK(ready_within(ready_read, 10s));
   CHECK(ready_within(next_read, 10s));
-  CHECK_FALSE(slow_read.is_ready());
+  CHECK_FALSE(slow_read.is_done());
 
   hold.release();
-  CHECK(std::move(slow_read).get(30s) == length);
-  CHECK(std::move(ready_read).get(30s) == length);
-  CHECK(std::move(next_read).get(30s) == length);
+  CHECK(slow_read.wait_get(30s) == length);
+  CHECK(ready_read.wait_get(30s) == length);
+  CHECK(next_read.wait_get(30s) == length);
   CHECK(slow.download() == sub(expected, 0, length));
   CHECK(ready.download() == sub(expected, length, length));
   CHECK(next.download() == sub(expected, 2 * length, length));
@@ -1420,10 +1546,10 @@ TEST_CASE("a waiting low-priority cufile read is served after four high-priority
   } const release;
 
   device_bytes destination(8 * length);
-  std::vector<cucascade::exec::semi_future<std::size_t>> reads;
+  std::vector<cucascade::test::started_sender<std::size_t>> reads;
   auto read = [&](std::size_t i, io_priority priority) {
-    reads.push_back(started.context.device_read_async_io(
-      *object, i * stride, length, destination.data + i * length, destination.stream(), priority));
+    reads.push_back(cucascade::test::start_sender(started.context.device_read_async_io(
+      *object, i * stride, length, destination.data + i * length, destination.stream(), priority)));
   };
 
   // The lane stays inside its first read while the others queue up behind it.
@@ -1440,7 +1566,7 @@ TEST_CASE("a waiting low-priority cufile read is served after four high-priority
   }
   hold_reads = false;
   for (auto& pending : reads) {
-    CHECK(std::move(pending).get(30s) == length);
+    CHECK(pending.wait_get(30s) == length);
   }
 
   std::lock_guard const lock(read_order_mutex);
@@ -1464,12 +1590,14 @@ TEST_CASE("a cufile context reports what its reactors moved", "[io][cufile][gpu]
 
   // Two lane slots of file in, then out.
   device_bytes buffer(expected.size());
-  CHECK(started.context
-          .device_read_async_io(*readable, 0, expected.size(), buffer.data, buffer.stream())
-          .get(30s) == expected.size());
   CHECK(
-    started.context.device_write_async(*writable, 0, expected.size(), buffer.data, buffer.stream())
-      .get(30s) == expected.size());
+    cucascade::test::sync_wait_for(started.context.device_read_async_io(
+                                     *readable, 0, expected.size(), buffer.data, buffer.stream()),
+                                   30s) == expected.size());
+  CHECK(
+    cucascade::test::sync_wait_for(started.context.device_write_async(
+                                     *writable, 0, expected.size(), buffer.data, buffer.stream()),
+                                   30s) == expected.size());
 
   auto const gauges = started.context.reactor_gauges();
   REQUIRE(gauges.size() == 1);
@@ -1516,7 +1644,12 @@ TEST_CASE("a cufile worker that cannot select its GPU fails start instead of the
   cufile_reactor reactor{small_config(), 0};
   {
     failing_worker_setup const failing{cudaErrorLaunchFailure};
-    CHECK_THROWS_AS(reactor.start(), cucascade::cuda_error);
+    try {
+      reactor.start();
+      FAIL("expected worker device selection to fail");
+    } catch (cucascade::cuda_status_error const& error) {
+      CHECK(error.error_code() == cudaErrorLaunchFailure);
+    }
   }
 
   // The failed start left nothing behind: the reactor starts again and reads.
@@ -1556,10 +1689,10 @@ TEST_CASE("cufile device I/O runs on the reactor of the buffer's GPU",
       auto read = context.device_read_async_io(
         *object, 0, expected.size(), destination.data, destination.stream());
       if (served) {
-        CHECK(std::move(read).get(30s) == expected.size());
+        CHECK(cucascade::test::sync_wait_for(std::move(read), 30s) == expected.size());
         CHECK(destination.download() == expected);
       } else {
-        CHECK_THROWS(std::move(read).get(30s));
+        CHECK_THROWS(cucascade::test::sync_wait_for(std::move(read), 30s));
       }
     }).join();
   };
@@ -1579,4 +1712,48 @@ TEST_CASE("cufile device I/O runs on the reactor of the buffer's GPU",
     read_on(started.context, 1, true);
     read_on(started.context, 0, false);
   }
+}
+
+TEST_CASE("cufile read defers ECCUncorrectable until stream completes then returns slot (CE-3)",
+          "[io][cufile][gpu]")
+{
+  if (!cufile_usable()) { SKIP("requires a CUDA device and a cuFile driver"); }
+  constexpr std::size_t length = 64 * KiB;
+  auto const expected          = pattern(2 * length, 29);
+  scratch_file file{expected};
+  fresh_arenas fresh;
+  auto cfg                = small_config();
+  cfg.lanes               = 1;
+  cfg.read_slots_per_lane = 1;
+  started_ioctx started{cfg};
+  auto object = started.context.open_io_object(file.path);
+  if (!registered(*object)) { SKIP("file cannot register with cuFile"); }
+
+  device_bytes destination(length);
+  cucascade::test::started_op<std::size_t> read;
+  {
+    failing_copy_queries failing{cudaErrorLaunchFailure, cudaErrorECCUncorrectable};
+    read                = cucascade::test::start_sender(started.context.device_read_async_io(
+      *object, 0, length, destination.data, destination.stream()));
+    auto const deadline = std::chrono::steady_clock::now() + 5s;
+    while (!cucascade::io::cufile::detail::stream_fault_observed_for_testing()) {
+      REQUIRE(std::chrono::steady_clock::now() < deadline);
+      std::this_thread::sleep_for(1ms);
+    }
+    CHECK_FALSE(read.is_done());
+    read.request_stop();
+    CHECK_FALSE(read.wait_for(std::chrono::milliseconds{20}));
+  }
+  try {
+    std::ignore = read.wait_get(30s);
+    FAIL("expected cuda_status_error(cudaErrorECCUncorrectable)");
+  } catch (cucascade::cuda_status_error const& err) {
+    CHECK(err.error_code() == cudaErrorECCUncorrectable);
+  }
+  // ECCUncorrectable is not terminal; the single slot was returned after stream completion.
+  device_bytes next(length);
+  CHECK(cucascade::test::sync_wait_for(
+          started.context.device_read_async_io(*object, length, length, next.data, next.stream()),
+          30s) == length);
+  CHECK(next.download() == sub(expected, length, length));
 }

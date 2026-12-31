@@ -16,6 +16,7 @@
  */
 
 #include "utils/child_test_runner.hpp"
+#include "utils/sender_test_helpers.hpp"
 
 #include <cucascade/error.hpp>
 #include <cucascade/io/cache/types.hpp>
@@ -1416,8 +1417,8 @@ TEST_CASE("io_uring ioctx reads a range-batched host read end to end",
       slices.emplace_back(r.offset, r.size, destination.get() + r.offset);
     }
     auto const object = file.open();
-    auto future       = ioctx.host_readv_async_io(*object, slices);
-    REQUIRE(std::move(future).get(std::chrono::seconds(30)) == expected);
+    REQUIRE(cucascade::test::sync_wait_for(ioctx.host_readv_async_io(*object, slices),
+                                           std::chrono::seconds(30)) == expected);
 
     // Every requested byte matches the file; every byte between ranges is untouched.
     std::size_t wrong = 0;
@@ -1479,7 +1480,8 @@ TEST_CASE("io_uring ioctx reactor_gauges reports low requests queued behind a he
                              host_buffer{plug_dst.get() + i * IO_BLOCK_SIZE});
     plug_slices.back().on_complete = plug.completion();
   }
-  auto plugged = ioctx.mixed_readv_async_io(*object, std::move(plug_slices));
+  auto plugged =
+    cucascade::test::start_sender(ioctx.mixed_readv_async_io(*object, std::move(plug_slices)));
   REQUIRE(plug.wait_held(n_reactors));
 
   // 40 equal low ranges: 20 per reactor, each share split 8 + 8 + 4.
@@ -1487,7 +1489,8 @@ TEST_CASE("io_uring ioctx reactor_gauges reports low requests queued behind a he
   for (std::size_t i = 0; i < n_ranges; ++i) {
     slices.emplace_back(i * stride, stride, destination.get() + i * stride);
   }
-  auto low = ioctx.host_readv_async_io(*object, slices, io_priority::low);
+  auto low =
+    cucascade::test::start_sender(ioctx.host_readv_async_io(*object, slices, io_priority::low));
 
   auto const gauges = ioctx.reactor_gauges();
   REQUIRE(gauges.size() == n_reactors);
@@ -1498,8 +1501,8 @@ TEST_CASE("io_uring ioctx reactor_gauges reports low requests queued behind a he
   }
 
   plug.release();
-  CHECK(std::move(plugged).get(std::chrono::seconds(30)) == n_reactors * IO_BLOCK_SIZE);
-  CHECK(std::move(low).get(std::chrono::seconds(30)) == total);
+  CHECK(plugged.wait_get(std::chrono::seconds(30)) == n_reactors * IO_BLOCK_SIZE);
+  CHECK(low.wait_get(std::chrono::seconds(30)) == total);
   for (std::size_t i = 0; i < total; i += 4093) {
     REQUIRE(destination.get()[i] == pattern_byte(i));
   }
@@ -1696,11 +1699,11 @@ TEST_CASE("io_uring shutdown cancels a parked low request", "[io][uring][priorit
 
 namespace {
 
-/// The errc a failed read future carries (errc{} when it did not fail with a system_error).
-[[nodiscard]] std::errc read_error(cucascade::exec::semi_future<std::size_t>&& future)
+/// The errc a failed read sender carries (errc{} when it did not fail with a system_error).
+[[nodiscard]] std::errc read_error(cucascade::io::bytes_sender&& sender)
 {
   try {
-    std::ignore = std::move(future).get(std::chrono::seconds(30));
+    std::ignore = cucascade::test::sync_wait_for(std::move(sender), std::chrono::seconds(30));
   } catch (std::system_error const& error) {
     return static_cast<std::errc>(error.code().value());
   } catch (...) {
@@ -1753,19 +1756,22 @@ TEST_CASE("io_uring device reads past EOF resolve with the bytes delivered", "[i
 
   device_scratch dst{2 * size};
   // A read running past EOF delivers the bytes up to it, and reports exactly those.
-  CHECK(ioctx.device_read_async_io(*object, 0, 2 * size, dst.get(), stream)
-          .get(std::chrono::seconds(30)) == size);
-  CHECK(ioctx.device_read_async_io(*object, size - 100, 5000, dst.get(), stream)
-          .get(std::chrono::seconds(30)) == 100);
-  CHECK(ioctx.device_read_async_io(*object, size, 4096, dst.get(), stream)
-          .get(std::chrono::seconds(30)) == 0);
+  CHECK(cucascade::test::sync_wait_for(
+          ioctx.device_read_async_io(*object, 0, 2 * size, dst.get(), stream),
+          std::chrono::seconds(30)) == size);
+  CHECK(cucascade::test::sync_wait_for(
+          ioctx.device_read_async_io(*object, size - 100, 5000, dst.get(), stream),
+          std::chrono::seconds(30)) == 100);
+  CHECK(cucascade::test::sync_wait_for(
+          ioctx.device_read_async_io(*object, size, 4096, dst.get(), stream),
+          std::chrono::seconds(30)) == 0);
   // The vector form reports the sum of what each slice delivered.
   using cucascade::io::slice;
   std::vector<slice> const slices{slice{0, 4096, dst.get()},
                                   slice{size - 10, 4096, dst.get() + 4096},
                                   slice{size + 4096, 4096, dst.get() + 8192}};
-  CHECK(ioctx.device_readv_async_io(*object, slices, stream).get(std::chrono::seconds(30)) ==
-        4096 + 10);
+  CHECK(cucascade::test::sync_wait_for(ioctx.device_readv_async_io(*object, slices, stream),
+                                       std::chrono::seconds(30)) == 4096 + 10);
   auto const got = dst.bytes();
   for (std::size_t i = 0; i < 10; ++i) {
     CHECK(got[4096 + i] == pattern_byte(size - 10 + i));
@@ -1823,8 +1829,9 @@ TEST_CASE("io_uring reads of a file truncated after open never report unread byt
   }
   SECTION("a part the file still holds reads in full")
   {
-    CHECK(ioctx.device_read_async_io(*object, 0, size / 2, dst.get(), stream)
-            .get(std::chrono::seconds(30)) == size / 2);
+    CHECK(cucascade::test::sync_wait_for(
+            ioctx.device_read_async_io(*object, 0, size / 2, dst.get(), stream),
+            std::chrono::seconds(30)) == size / 2);
   }
   ioctx.shutdown();
 }
@@ -1920,9 +1927,9 @@ TEST_CASE("io_uring device reads that fail after enqueuing a copy settle only on
   {
     hold_stream(stream, std::chrono::milliseconds{300});
     copy_event_record_failure const failing;
-    auto future = ioctx.device_read_async_io(
+    auto read = ioctx.device_read_async_io(
       *object, 0, size, static_cast<std::uint8_t*>(destination), ::cuda::stream_ref{stream});
-    CHECK_THROWS(std::move(future).get(std::chrono::seconds(30)));
+    CHECK_THROWS(cucascade::test::sync_wait_for(std::move(read), std::chrono::seconds(30)));
   }
   auto const bytes  = device_bytes_elsewhere(destination, size);
   std::size_t wrong = 0;
@@ -1966,10 +1973,11 @@ TEST_CASE("io_uring device reads whose copy event reports an error wait for the 
   {
     hold_stream(stream, std::chrono::milliseconds{300});
     failing_copy_queries const failing{cudaErrorLaunchFailure};
-    CHECK(ioctx
-            .device_read_async_io(
-              *object, 0, size, static_cast<std::uint8_t*>(destination), ::cuda::stream_ref{stream})
-            .get(std::chrono::seconds(30)) == size);
+    CHECK(
+      cucascade::test::sync_wait_for(
+        ioctx.device_read_async_io(
+          *object, 0, size, static_cast<std::uint8_t*>(destination), ::cuda::stream_ref{stream}),
+        std::chrono::seconds(30)) == size);
   }
   auto const bytes  = device_bytes_elsewhere(destination, size);
   std::size_t wrong = 0;
@@ -2007,16 +2015,17 @@ TEST_CASE("io_uring device reads stay pending while the copy's stream reports a 
 
   auto read = [&] {
     failing_copy_queries const failing{cudaErrorLaunchFailure, stream_error};
-    auto pending = ioctx.device_read_async_io(*object, 0, size, dst.get(), stream);
+    auto pending = cucascade::test::start_sender(
+      ioctx.device_read_async_io(*object, 0, size, dst.get(), stream));
     std::this_thread::sleep_for(std::chrono::milliseconds{300});
-    CHECK_FALSE(pending.is_ready());
+    CHECK_FALSE(pending.is_done());
     return pending;
   }();
-  CHECK(std::move(read).get(std::chrono::seconds(30)) == size);
+  CHECK(read.wait_get(std::chrono::seconds(30)) == size);
   // The slot came back.
   CHECK(
-    ioctx.device_read_async_io(*object, 0, size, dst.get(), stream).get(std::chrono::seconds(30)) ==
-    size);
+    cucascade::test::sync_wait_for(ioctx.device_read_async_io(*object, 0, size, dst.get(), stream),
+                                   std::chrono::seconds(30)) == size);
   ioctx.shutdown();
 }
 
@@ -2039,8 +2048,8 @@ TEST_CASE("io_uring device reads fail with the status that put the copy's contex
   {
     failing_copy_queries const failing{cudaErrorLaunchFailure, cudaErrorIllegalAddress};
     try {
-      std::ignore = ioctx.device_read_async_io(*object, 0, size, dst.get(), stream)
-                      .get(std::chrono::seconds(30));
+      std::ignore = cucascade::test::sync_wait_for(
+        ioctx.device_read_async_io(*object, 0, size, dst.get(), stream), std::chrono::seconds(30));
       FAIL("the read resolved although its context is out of service");
     } catch (cucascade::cuda_status_error const& error) {
       CHECK(error.error_code() == cudaErrorIllegalAddress);
@@ -2072,12 +2081,13 @@ TEST_CASE("io_uring device reads whose copy fails to start wait out a non-fatal 
   copy_event_record_failure const failing_record;
   auto read = [&] {
     failing_copy_queries const failing{cudaSuccess, cudaErrorInvalidValue};
-    auto pending = ioctx.device_read_async_io(*object, 0, size, dst.get(), stream);
+    auto pending = cucascade::test::start_sender(
+      ioctx.device_read_async_io(*object, 0, size, dst.get(), stream));
     std::this_thread::sleep_for(std::chrono::milliseconds{300});
-    CHECK_FALSE(pending.is_ready());
+    CHECK_FALSE(pending.is_done());
     return pending;
   }();
-  CHECK_THROWS(std::move(read).get(std::chrono::seconds(30)));
+  CHECK_THROWS(read.wait_get(std::chrono::seconds(30)));
   ioctx.shutdown();
 }
 
@@ -2109,13 +2119,13 @@ TEST_CASE("io_uring device reads order after the caller's default streams", "[io
   // a copy not ordered after it lands first and is then zeroed.
   hold_stream(caller_stream, std::chrono::milliseconds{300});
   REQUIRE(cudaMemsetAsync(destination, 0, size, caller_stream) == cudaSuccess);
-  CHECK(ioctx
-          .device_read_async_io(*object,
-                                0,
-                                size,
-                                static_cast<std::uint8_t*>(destination),
-                                ::cuda::stream_ref{caller_stream})
-          .get(std::chrono::seconds(30)) == size);
+  CHECK(cucascade::test::sync_wait_for(
+          ioctx.device_read_async_io(*object,
+                                     0,
+                                     size,
+                                     static_cast<std::uint8_t*>(destination),
+                                     ::cuda::stream_ref{caller_stream}),
+          std::chrono::seconds(30)) == size);
   REQUIRE(cudaStreamSynchronize(caller_stream) == cudaSuccess);
   auto const bytes  = device_bytes_elsewhere(destination, size);
   std::size_t wrong = 0;
@@ -2124,5 +2134,59 @@ TEST_CASE("io_uring device reads order after the caller's default streams", "[io
   }
   CHECK(wrong == 0);
   REQUIRE(cudaFree(destination) == cudaSuccess);
+  ioctx.shutdown();
+}
+
+TEST_CASE("io_uring device reads defer ECCUncorrectable until stream completes then preserve ECC",
+          "[io][uring][gpu]")
+{
+  int devices = 0;
+  if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
+    std::ignore = cudaGetLastError();
+    SKIP("requires a CUDA device");
+  }
+  constexpr std::size_t size = 1UL << 20;
+  pattern_file const file{size};
+  ioctx_staging staging{1};
+  uring_ioctx ioctx{1, staging.context()};
+  ioctx.start();
+  auto const object = file.open();
+  device_scratch dst{size};
+  auto const stream = ::cuda::stream_ref{cudaStream_t{nullptr}};
+
+  cucascade::test::started_op<std::size_t> read;
+  {
+    failing_copy_queries const failing{cudaErrorLaunchFailure, cudaErrorECCUncorrectable};
+    read = cucascade::test::start_sender(
+      ioctx.device_read_async_io(*object, 0, size, dst.get(), stream));
+    // Observe the physical read leave the kernel, then fence a further poll of
+    // its H2D on the same worker before requesting stop.
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    for (;;) {
+      auto const gauges = ioctx.reactor_gauges();
+      if (!gauges.empty() && gauges.front().bytes_submitted >= size &&
+          gauges.front().inflight_ops == 0) {
+        break;
+      }
+      REQUIRE(std::chrono::steady_clock::now() < deadline);
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    std::uint8_t marker = 0;
+    REQUIRE(cucascade::test::sync_wait_for(ioctx.host_read_async_io(*object, 0, 1, &marker),
+                                           std::chrono::seconds{5}) == 1);
+    CHECK_FALSE(read.is_done());
+    read.request_stop();
+    CHECK_FALSE(read.wait_for(std::chrono::milliseconds{20}));
+  }
+  try {
+    std::ignore = read.wait_get(std::chrono::seconds(30));
+    FAIL("expected cuda_status_error(cudaErrorECCUncorrectable)");
+  } catch (cucascade::cuda_status_error const& err) {
+    CHECK(err.error_code() == cudaErrorECCUncorrectable);
+  }
+  // Slot was returned (not quarantined) after DMA quiesced: follow-up read succeeds.
+  CHECK(
+    cucascade::test::sync_wait_for(ioctx.device_read_async_io(*object, 0, size, dst.get(), stream),
+                                   std::chrono::seconds(30)) == size);
   ioctx.shutdown();
 }

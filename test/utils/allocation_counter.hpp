@@ -18,21 +18,23 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 
 namespace cucascade::test {
 
+namespace detail {
+struct allocation_scope_record;
+}
+
 /**
- * @brief Counts the calling thread's global `operator new` calls while in scope.
+ * @brief Counts global host heap allocations (`operator new`, including array, nothrow, and
+ * over-aligned `std::align_val_t` overloads) on the constructing thread and tracks live/peak
+ * requested bytes across frees on any thread while in scope.
  *
- * A test binary that links `utils/allocation_counter.cpp` replaces the global allocation
- * functions with malloc/free pass-throughs that also count calls made by a thread holding a
- * live scope, so a test can assert that a code path does not allocate, or make one of its
- * allocations fail (fail_at()).  Other threads are not counted.  Scopes do not nest.
- *
- * The complete unaligned scalar/array/nothrow family is replaced and counted.
- * Aligned forms (`std::align_val_t`) are not replaced or counted. Explicit forwarding
- * avoids mixing independently interposed sanitizer nothrow allocations with our free.
- * These custom allocations use malloc/free tags, not ASan's standard C++ family tags.
+ * Also supports deterministic fault injection (`fail_at` / `fail_from`) for testing OOM paths.
+ * Requires `allocation_counter.cpp` to be linked into the test binary (one replacement set per
+ * binary).
  */
 class scoped_allocation_counter {
  public:
@@ -42,29 +44,56 @@ class scoped_allocation_counter {
   scoped_allocation_counter(scoped_allocation_counter const&)            = delete;
   scoped_allocation_counter& operator=(scoped_allocation_counter const&) = delete;
 
-  /// Allocations this thread made since the scope began.
+  /// Total allocation attempts (unaligned + aligned) observed on this thread while active.
   [[nodiscard]] std::size_t count() const noexcept;
+  [[nodiscard]] std::size_t attempts() const noexcept { return count(); }
 
-  /**
-   * @brief Make this thread's @p n-th allocation in the scope throw `std::bad_alloc`.
-   *
-   * A nothrow form returns null instead.  Counted from the start of the scope, as count() is,
-   * and the failed call counts too, so `fail_at(count() + 1)` fails the next allocation.  Only
-   * that one call fails; later ones succeed.  0 disarms it, and the fault ends with the scope.
-   * A test can sweep @p n from 1 until a call makes fewer than @p n allocations, to fail each
-   * allocation of a path in turn.
-   */
+  /// Allocation attempts that succeeded vs failed (injected or underlying allocator failure).
+  [[nodiscard]] std::size_t succeeded() const noexcept;
+  [[nodiscard]] std::size_t failed() const noexcept;
+
+  /// Over-aligned (`std::align_val_t`) allocation attempts, successes, and failures.
+  [[nodiscard]] std::size_t aligned_attempts() const noexcept;
+  [[nodiscard]] std::size_t aligned_succeeded() const noexcept;
+  [[nodiscard]] std::size_t aligned_failed() const noexcept;
+
+  /// Frees (on any thread) matched back to allocations recorded by this scope.
+  [[nodiscard]] std::size_t deallocations() const noexcept;
+
+  /// Currently live requested bytes and simultaneous peak live requested bytes for this scope.
+  [[nodiscard]] std::size_t live_bytes() const noexcept;
+  [[nodiscard]] std::size_t peak_live_bytes() const noexcept;
+  [[nodiscard]] std::size_t total_requested_bytes() const noexcept;
+
+  /// Metadata about the most recent succeeded and failed allocation in this scope.
+  [[nodiscard]] std::uintptr_t last_succeeded_addr() const noexcept;
+  [[nodiscard]] std::size_t last_succeeded_size() const noexcept;
+  [[nodiscard]] std::size_t last_succeeded_align() const noexcept;
+  [[nodiscard]] std::size_t last_failed_seq() const noexcept;
+  [[nodiscard]] std::size_t last_failed_size() const noexcept;
+  [[nodiscard]] std::size_t last_failed_align() const noexcept;
+
+  /// Whether internal zero-alloc tracking succeeded without table overflow or accounting errors.
+  [[nodiscard]] bool table_overflowed() const noexcept;
+  [[nodiscard]] bool accounting_error() const noexcept;
+  [[nodiscard]] bool accounting_ok() const noexcept
+  {
+    return !table_overflowed() && !accounting_error();
+  }
+
+  /// Make the n-th (1-based) allocation attempt on this thread fail with std::bad_alloc (or
+  /// nullptr for nothrow overloads). Pass 0 to disable.
   void fail_at(std::size_t n) noexcept;
 
-  /**
-   * @brief Make every allocation of this thread from the @p n-th on throw `std::bad_alloc`.
-   *
-   * A sustained shortage, for paths that must recover without allocating: unlike fail_at(),
-   * the recovery's own allocations fail too.  Counted as fail_at() is.  With @p count, only
-   * that many allocations fail (a shortage that ends); 0 = every one until the scope ends.
-   * @p n 0 disarms it, and the fault ends with the scope.
-   */
-  void fail_from(std::size_t n, std::size_t count = 0) noexcept;
+  /// Make up to `count` consecutive allocation attempts starting from the n-th (1-based) fail.
+  /// Pass n == 0 or count == 0 to disable.
+  void fail_from(std::size_t n,
+                 std::size_t count = std::numeric_limits<std::size_t>::max()) noexcept;
+
+ private:
+  scoped_allocation_counter* _prev{nullptr};
+  detail::allocation_scope_record* _record{nullptr};
+  std::uint64_t _scope_id{0};
 };
 
 }  // namespace cucascade::test

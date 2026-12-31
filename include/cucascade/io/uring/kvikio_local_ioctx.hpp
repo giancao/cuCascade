@@ -155,10 +155,11 @@ class kvikio_local_ioctx final : public ioctx {
                            std::size_t size,
                            std::uint8_t* dst) override;
 
-  exec::semi_future<std::size_t> mixed_readv_async_io(
+  [[nodiscard]] bytes_sender mixed_readv_async_io(
     io_object const& obj, std::vector<prepared_io_slice>&& slices) noexcept override;
 
  protected:
+  [[nodiscard]] bool supports_deferred_destroy() const noexcept override { return true; }
   std::shared_ptr<io_object> create_io_object(std::string path) override;
   void validate_read_admission(io_object const& obj) const override;
   [[nodiscard]] bool host_read_io_records_failure() const noexcept override { return true; }

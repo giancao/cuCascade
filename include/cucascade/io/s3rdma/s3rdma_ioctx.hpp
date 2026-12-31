@@ -79,7 +79,7 @@ class s3rdma_ioctx : public ioctx {
 
   /// The sole asynchronous backend hook; every scalar / vector host / device
   /// read is lowered to prepared slices and forwarded here.
-  exec::semi_future<size_t> mixed_readv_async_io(
+  [[nodiscard]] bytes_sender mixed_readv_async_io(
     const io_object& obj, std::vector<prepared_io_slice>&& slices) noexcept override;
 
  protected:

@@ -63,6 +63,16 @@ endif()
 
 string(REPLACE ";" "|" _kvikio_prefix_path "${CMAKE_PREFIX_PATH}")
 
+set(_kvikio_stdexec_cmake_args)
+if(CUCASCADE_STDEXEC_EXTERNAL)
+  list(APPEND _kvikio_stdexec_cmake_args
+       "-Dstdexec_DIR=${CUCASCADE_STDEXEC_CONFIG_DIR}" "-UCPM_stdexec_SOURCE")
+else()
+  list(APPEND _kvikio_stdexec_cmake_args
+       "-DCPM_stdexec_SOURCE=${CUCASCADE_STDEXEC_SOURCE_DIR}"
+       "-Dstdexec_DIR=stdexec_DIR-NOTFOUND")
+endif()
+
 ExternalProject_Add(
   cucascade_kvikio_build
   SOURCE_DIR "${CUCASCADE_KVIKIO_SOURCE_DIR}"
@@ -87,12 +97,26 @@ ExternalProject_Add(
     -DKvikIO_REMOTE_SUPPORT=OFF
     -DKvikIO_IO_URING_SUPPORT=ON
     -DKvikIO_IO_URING_HTTP_SUPPORT=ON
+    ${_kvikio_stdexec_cmake_args}
     INSTALL_BYPRODUCTS
     "${_kvikio_archive}"
     "${CUCASCADE_KVIKIO_HEADER_SENTINEL}"
     "${CUCASCADE_KVIKIO_HTTP_HEADER_SENTINEL}"
   USES_TERMINAL_CONFIGURE ON
   USES_TERMINAL_BUILD ON)
+
+ExternalProject_Add_Step(
+  cucascade_kvikio_build verify_stdexec_origin
+  DEPENDEES configure
+  DEPENDERS build
+  ALWAYS ON
+  COMMAND
+    ${CMAKE_COMMAND}
+    "-DKVIKIO_BUILD_DIR=${CMAKE_BINARY_DIR}/kvikio-private-build"
+    "-DEXPECTED_EXTERNAL=${CUCASCADE_STDEXEC_EXTERNAL}"
+    "-DEXPECTED_CONFIG_DIR=${CUCASCADE_STDEXEC_CONFIG_DIR}"
+    "-DEXPECTED_SOURCE_DIR=${CUCASCADE_STDEXEC_SOURCE_DIR}" -P
+    "${PROJECT_SOURCE_DIR}/cmake/verify_kvikio_stdexec.cmake")
 
 # The imported target's include directory must exist at configure time.
 file(MAKE_DIRECTORY "${CUCASCADE_KVIKIO_INCLUDE_DIR}")

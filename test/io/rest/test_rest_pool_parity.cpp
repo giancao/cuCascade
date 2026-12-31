@@ -34,6 +34,7 @@
 #include "rest_contract_test_utils.hpp"
 #include "utils/child_test_runner.hpp"
 #include "utils/hardware_requirements.hpp"
+#include "utils/sender_test_helpers.hpp"
 
 #include <cucascade/exec/thread_util.hpp>
 #include <cucascade/io/io_context.hpp>
@@ -171,7 +172,7 @@ std::vector<std::uint8_t> read_range(probed_ioctx& ioctx,
 {
   std::vector<std::uint8_t> out(size);
   std::vector<slice> slices{slice{offset, size, out.data()}};
-  REQUIRE(std::move(ioctx.host_readv_async_io(object, slices)).get(30s) == size);
+  REQUIRE(cucascade::test::sync_wait_for(ioctx.host_readv_async_io(object, slices), 30s) == size);
   return out;
 }
 
@@ -530,14 +531,14 @@ TEST_CASE("rest pool: idle upkeep never spins the worker while a GET is in fligh
   auto object = ioctx->open_io_object("s3://spin-bucket/object.bin", 64UL << 10);
   std::vector<std::uint8_t> out(64UL << 10);
   std::vector<slice> slices{slice{0, out.size(), out.data()}};
-  auto future = ioctx->host_readv_async_io(*object, slices);
+  auto op = cucascade::test::start_sender(ioctx->host_readv_async_io(*object, slices));
   REQUIRE(control->wait_for_holds(1, 5s));
   // The GET is held: the worker has nothing to do but wait for the network.
   auto const before = ioctx->reactor_stats().passes;
   std::this_thread::sleep_for(1s);
   auto const passes = ioctx->reactor_stats().passes - before;
   control->release_all();
-  REQUIRE(std::move(future).get(10s) == out.size());
+  REQUIRE(op.wait_get(10s) == out.size());
   CHECK(passes < 100);
 }
 
@@ -699,7 +700,8 @@ TEST_CASE("rest dispatch splits one read across fan_out reactors", "[rest][fan_o
   for (std::size_t i = 0; i < 16; ++i) {
     slices.push_back(slice{i * (64UL << 10), 64UL << 10, out.data() + i * (64UL << 10)});
   }
-  REQUIRE(std::move(ioctx->host_readv_async_io(*object, slices)).get(30s) == payload.size());
+  REQUIRE(cucascade::test::sync_wait_for(ioctx->host_readv_async_io(*object, slices), 30s) ==
+          payload.size());
   require_rest_bytes_equal(out, payload);
   std::size_t used = 0;
   for (std::size_t r = 0; r < 4; ++r) {
@@ -875,7 +877,7 @@ TEST_CASE("rest work queued during a worker pass starts in the same pass", "[res
   std::shared_ptr<probed_ioctx> ioctx;
   std::shared_ptr<cucascade::io::io_object> follow_object;
   std::vector<std::uint8_t> follow(4096);
-  std::optional<cucascade::exec::semi_future<std::size_t>> follow_future;
+  std::optional<cucascade::test::started_sender<std::size_t>> follow_op;
   rest::testing::reactor_events events;
   events.on_get_started = [&](std::string_view key, std::size_t attempt, std::uint64_t waits) {
     std::lock_guard lock{mutex};
@@ -886,8 +888,9 @@ TEST_CASE("rest work queued during a worker pass starts in the same pass", "[res
       std::lock_guard lock{mutex};
       finished_at[std::string(key) + "#" + std::to_string(attempt)] = waits;
       // A request enqueued from a completion (on the worker thread itself).
-      if (key == "first.bin" && !follow_future) {
-        follow_future = ioctx->host_read_async_io(*follow_object, 0, follow.size(), follow.data());
+      if (key == "first.bin" && !follow_op) {
+        follow_op.emplace(cucascade::test::start_sender(
+          ioctx->host_read_async_io(*follow_object, 0, follow.size(), follow.data())));
       }
     };
   events_guard const guard{&events};
@@ -901,9 +904,9 @@ TEST_CASE("rest work queued during a worker pass starts in the same pass", "[res
     require_rest_bytes_equal(read_range(*ioctx, *first, 0, 4096), {payload.data(), 4096});
     REQUIRE(wait_until([&] {
       std::lock_guard lock{mutex};
-      return follow_future.has_value();
+      return follow_op.has_value();
     }));
-    REQUIRE(std::move(*follow_future).get(10s) == follow.size());
+    REQUIRE(follow_op->wait_get(10s) == follow.size());
     std::lock_guard lock{mutex};
     REQUIRE(finished_at.contains("first.bin#0"));
     REQUIRE(started_at.contains("follow.bin#0"));
@@ -952,7 +955,8 @@ TEST_CASE("rest control-plane batches do not starve demand reads", "[rest][fairn
     auto const t0 = std::chrono::steady_clock::now();
     std::vector<std::uint8_t> out(4096);
     std::vector<slice> one{slice{0, out.size(), out.data()}};
-    REQUIRE(std::move(ioctx->host_readv_async_io(*object, one)).get(30s) == out.size());
+    REQUIRE(cucascade::test::sync_wait_for(ioctx->host_readv_async_io(*object, one), 30s) ==
+            out.size());
     worst = std::max(
       worst,
       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0));

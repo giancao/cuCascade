@@ -67,7 +67,16 @@ struct kvikio_local_ioctx::impl {
   // close() only knows about submitted senders. Cover validation, inline
   // completions and the interval between successive sub-batch starts too.
   adapter::submission_tracker tracker;
-  std::shared_ptr<kx::IoContext> ctx;
+  std::shared_ptr<void> ctx_owner;
+
+  [[nodiscard]] std::shared_ptr<kx::IoContext> ctx() const noexcept
+  {
+    return std::static_pointer_cast<kx::IoContext>(ctx_owner);
+  }
+  [[nodiscard]] kx::IoContext* ctx_raw() const noexcept
+  {
+    return static_cast<kx::IoContext*>(ctx_owner.get());
+  }
 };
 
 kvikio_local_ioctx::kvikio_local_ioctx(passkey,
@@ -160,7 +169,7 @@ std::shared_ptr<kvikio_local_ioctx> kvikio_local_ioctx::create(
 
   std::size_t const planned = kx::IoContext::planned_host_staging_bytes(opts);
   auto pimpl                = std::make_unique<impl>();
-  pimpl->ctx                = std::make_shared<kx::IoContext>(std::move(opts));
+  pimpl->ctx_owner          = std::make_shared<kx::IoContext>(std::move(opts));
 
   auto* raw = new kvikio_local_ioctx(
     passkey{}, cfg, block_size, /*has_device_staging=*/false, planned, dom, std::move(pimpl));
@@ -285,7 +294,7 @@ std::shared_ptr<kvikio_local_ioctx> kvikio_local_ioctx::create(
   std::size_t const planned = kx::IoContext::planned_host_staging_bytes(opts);
   auto pimpl                = std::make_unique<impl>();
   try {
-    pimpl->ctx = std::make_shared<kx::IoContext>(std::move(opts));
+    pimpl->ctx_owner = std::make_shared<kx::IoContext>(std::move(opts));
   } catch (kx::CudaError const& e) {
     auto const status = adapter::cu_result_to_cuda_error(e.code());
     throw cuda_status_error(status,
@@ -305,11 +314,11 @@ void kvikio_local_ioctx::start()
     throw std::logic_error("kvikio_local_ioctx: cannot start() after shutdown()");
   }
   if (_state == lifecycle_state::running) { return; }
-  if (_impl == nullptr || _impl->ctx == nullptr) {
+  if (_impl == nullptr || _impl->ctx_raw() == nullptr) {
     throw std::logic_error("kvikio_local_ioctx: KvikIO context is null");
   }
   // Verify planned vs actual host staging bytes (also anchors S1.1.b symbol).
-  std::size_t const actual = _impl->ctx->host_staging_bytes();
+  std::size_t const actual = _impl->ctx_raw()->host_staging_bytes();
   if (actual != _planned_staging_bytes) {
     throw std::runtime_error("kvikio_local_ioctx: host_staging_bytes mismatch (planned=" +
                              std::to_string(_planned_staging_bytes) +
@@ -325,8 +334,10 @@ void kvikio_local_ioctx::shutdown() noexcept
     std::unique_lock<std::shared_mutex> lock(_lifecycle_mtx);
     _state = lifecycle_state::closed;
     _closed.store(true, std::memory_order_release);
-    if (_impl != nullptr) { ctx = _impl->ctx; }
+    if (_impl != nullptr) { ctx = _impl->ctx(); }
   }
+  // Even a reentrant close must reject late starts of already created pure cache hits.
+  if (auto c = cache_weak().lock()) { c->close_inflight_io(); }
   if (ctx == nullptr) { return; }
   if (io::detail::in_defer_destroy_scope()) {
     // Re-entrant shutdown from inside a reactor worker or inline callback:
@@ -351,7 +362,9 @@ void kvikio_local_ioctx::shutdown() noexcept
   // Pure cache hits never enter the transport. An asynchronous reentrant
   // close does not own the cache lifecycle: only the explicit closer (or
   // pre_destroy) drains it. The cache object remains valid until shutdown_cache.
-  if (!_lifetime_domain->on_reaper_thread() && cache()) { cache()->drain_inflight_io(); }
+  if (!_lifetime_domain->on_reaper_thread()) {
+    if (auto c = cache_weak().lock()) { c->drain_inflight_io(); }
+  }
   _impl->tracker.wait_idle();
   // Non-worker caller (including the reaper): always wait on KvikIO's idempotent
   // close() so shutdown() remains a strict drain barrier even after a prior
@@ -373,7 +386,8 @@ bool kvikio_local_ioctx::supports(std::string_view path) const noexcept
 std::size_t kvikio_local_ioctx::host_staging_bytes() const noexcept
 {
   std::shared_lock<std::shared_mutex> lock(_lifecycle_mtx);
-  return (_impl != nullptr && _impl->ctx != nullptr) ? _impl->ctx->host_staging_bytes() : 0;
+  return (_impl != nullptr && _impl->ctx_raw() != nullptr) ? _impl->ctx_raw()->host_staging_bytes()
+                                                           : 0;
 }
 
 std::vector<byte_range> kvikio_local_ioctx::align_and_coalesce(
@@ -387,11 +401,11 @@ std::shared_ptr<io_object> kvikio_local_ioctx::create_io_object(std::string path
   std::shared_ptr<kx::IoContext> ctx;
   {
     std::shared_lock<std::shared_mutex> lock(_lifecycle_mtx);
-    if (_state == lifecycle_state::closed || _impl == nullptr || _impl->ctx == nullptr) {
+    if (_state == lifecycle_state::closed || _impl == nullptr || _impl->ctx_raw() == nullptr) {
       throw std::system_error(std::make_error_code(std::errc::operation_canceled),
                               "kvikio_local_ioctx: context is shut down");
     }
-    ctx = _impl->ctx;
+    ctx = _impl->ctx();
   }
   try {
     auto handle = ctx->open(path);
@@ -407,8 +421,7 @@ void kvikio_local_ioctx::validate_read_admission(io_object const& obj) const
 {
   std::ignore = adapter::as_kvikio_object(obj, this, k_tag);
   if (_closed.load(std::memory_order_acquire)) {
-    throw std::system_error(std::make_error_code(std::errc::operation_canceled),
-                            "kvikio_local_ioctx: context is shut down");
+    throw io::detail::closed_read{"kvikio_local_ioctx: context is shut down"};
   }
 }
 
@@ -427,17 +440,17 @@ std::size_t kvikio_local_ioctx::host_read_io(io_object const& obj,
   std::shared_ptr<kx::IoContext> ctx;
   {
     std::shared_lock<std::shared_mutex> lock(_lifecycle_mtx);
-    if (_state == lifecycle_state::closed || _impl == nullptr || _impl->ctx == nullptr) {
+    if (_state == lifecycle_state::closed || _impl == nullptr || _impl->ctx_raw() == nullptr) {
       auto err = adapter::make_canceled_ptr("kvikio_local_ioctx: context is shut down");
-      io_attribution_commit{attribution_ledger(), attribution_role()}.commit_failure(err);
+      io_attribution_commit{attribution_ledger(), attribution_role()}.commit_failure_category(true);
       std::rethrow_exception(err);
     }
-    ctx = _impl->ctx;
+    ctx = _impl->ctx();
   }
   return adapter::run_host_read(*this, ctx, _closed, obj, offset, size, dst, k_tag);
 }
 
-exec::semi_future<std::size_t> kvikio_local_ioctx::mixed_readv_async_io(
+bytes_sender kvikio_local_ioctx::mixed_readv_async_io(
   io_object const& obj, std::vector<prepared_io_slice>&& input_slices) noexcept
 {
   io::detail::defer_destroy_scope const guard;
@@ -451,33 +464,56 @@ exec::semi_future<std::size_t> kvikio_local_ioctx::mixed_readv_async_io(
     return adapter::reject_mixed_readv(input_slices, std::move(err));
   }
 
-  std::shared_ptr<kx::IoContext> ctx;
-  adapter::submission_tracker::scope submission;
   {
     std::shared_lock<std::shared_mutex> lock(_lifecycle_mtx);
-    if (_state == lifecycle_state::closed || _impl == nullptr || _impl->ctx == nullptr) {
+    if (_state == lifecycle_state::closed || _impl == nullptr || _impl->ctx_raw() == nullptr) {
       auto err = adapter::make_canceled_ptr("kvikio_local_ioctx: context is shut down");
-      io_attribution_commit{attribution_ledger(), attribution_role()}.commit_failure(err);
+      io_attribution_commit{attribution_ledger(), attribution_role()}.commit_failure_category(
+        /*canceled=*/true);
       lock.unlock();  // A rejection callback may re-enter shutdown().
-      return adapter::reject_mixed_readv(input_slices, std::move(err));
+      return adapter::reject_mixed_readv(input_slices, std::move(err), /*is_canceled=*/true);
     }
-    _impl->tracker.submitting.fetch_add(1, std::memory_order_relaxed);
-    submission.owner = &_impl->tracker;
-    ctx              = _impl->ctx;
   }
 
-  return adapter::submit_mixed_readv(*this,
-                                     std::move(ctx),
-                                     std::move(submission),
-                                     _closed,
-                                     _staging_block_size,
-                                     _has_device_staging,
-                                     obj,
-                                     std::move(input_slices),
-                                     k_tag);
+  adapter::lifecycle_gate gate{};
+  gate.provider = this;
+  gate.acquire  = [](void* provider,
+                    adapter::submission_tracker::scope& out_scope,
+                    bool& out_closed,
+                    bool& /*out_not_started*/) noexcept -> std::shared_ptr<kx::IoContext> {
+    auto* self = static_cast<kvikio_local_ioctx*>(provider);
+    std::shared_lock<std::shared_mutex> lock(self->_lifecycle_mtx);
+    if (self->_state == lifecycle_state::closed || self->_impl == nullptr ||
+        self->_impl->ctx_raw() == nullptr) {
+      out_closed = true;
+      return nullptr;
+    }
+    self->_impl->tracker.submitting.fetch_add(1, std::memory_order_relaxed);
+    out_scope = adapter::submission_tracker::scope{&self->_impl->tracker};
+    return self->_impl->ctx();
+  };
+
+  return adapter::make_mixed_readv_sender(*this,
+                                          gate,
+                                          _closed,
+                                          _staging_block_size,
+                                          _has_device_staging,
+                                          obj,
+                                          std::move(input_slices),
+                                          k_tag);
 }
 
 namespace test_hooks {
+
+std::exception_ptr illegal_address_exception()
+{
+  return std::make_exception_ptr(kx::CudaError(CUDA_ERROR_ILLEGAL_ADDRESS));
+}
+
+std::exception_ptr translate_exception(std::exception_ptr error) noexcept
+{
+  return adapter::translate_exception(std::move(error), false, k_tag);
+}
 
 std::uint64_t kvikio_deferred_destroy_count() noexcept { return adapter::deferred_destroy_count(); }
 

@@ -18,7 +18,6 @@
 #pragma once
 
 #include <cucascade/exec/invocable.hpp>
-#include <cucascade/exec/semi_future.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/object_store_config.hpp>
 #include <cucascade/io/rest/config.hpp>
@@ -193,10 +192,11 @@ class kvikio_rest_ioctx final : public ioctx {
                            std::size_t size,
                            std::uint8_t* dst) override;
 
-  exec::semi_future<std::size_t> mixed_readv_async_io(
+  [[nodiscard]] bytes_sender mixed_readv_async_io(
     io_object const& obj, std::vector<prepared_io_slice>&& slices) noexcept override;
 
  protected:
+  [[nodiscard]] bool supports_deferred_destroy() const noexcept override { return true; }
   std::shared_ptr<io_object> create_io_object(std::string path) override;
   std::shared_ptr<io_object> create_io_object(std::string path, open_hint hint) override;
   std::shared_ptr<io_object> create_io_object(std::string path, std::uint64_t known_size) override;

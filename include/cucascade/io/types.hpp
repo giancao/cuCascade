@@ -382,6 +382,10 @@ struct device_buffer {
   std::shared_ptr<void> stream_owner;
 };
 
+namespace detail {
+std::size_t& completion_callback_scope_depth() noexcept;
+}  // namespace detail
+
 class prepared_io_completion final {
  public:
   using callback_type = exec::invocable<void(std::span<cache::cached_chunk* const>, bool) noexcept>;
@@ -396,6 +400,10 @@ class prepared_io_completion final {
 
   void operator()(std::span<cache::cached_chunk* const> chunks, bool success) noexcept
   {
+    struct scope_guard {
+      scope_guard() noexcept { ++detail::completion_callback_scope_depth(); }
+      ~scope_guard() noexcept { --detail::completion_callback_scope_depth(); }
+    } const cb_guard;
     std::lock_guard lock(_mutex);
     _callback(chunks, success);
   }

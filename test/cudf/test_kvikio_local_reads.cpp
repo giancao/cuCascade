@@ -19,6 +19,7 @@
 
 #include "cache_test_fixture.hpp"
 #include "utils/cuda_test_utils.hpp"
+#include "utils/sender_test_helpers.hpp"
 
 #include <cucascade/cudf/datasource.hpp>
 #include <cucascade/cudf/disk_io_context.hpp>
@@ -176,9 +177,8 @@ TEST_CASE("kvikio local provider serves both host and device reads via factory (
   void* device = nullptr;
   REQUIRE(cudaMalloc(&device, 131072) == cudaSuccess);
   auto const stream = ::cuda::stream_ref{cudaStream_t{nullptr}};
-  CHECK(std::move(context.device_read_async_io(
-                    *object, 8192, 131072, static_cast<std::uint8_t*>(device), stream))
-          .get() == 131072);
+  CHECK(cucascade::io::sync_wait(context.device_read_async_io(
+          *object, 8192, 131072, static_cast<std::uint8_t*>(device), stream)) == 131072);
   std::vector<std::uint8_t> back(131072);
   REQUIRE(cudaMemcpy(back.data(), device, back.size(), cudaMemcpyDeviceToHost) == cudaSuccess);
   CHECK(holds_file_bytes(back.data(), 8192, 131072));
@@ -292,7 +292,8 @@ TEST_CASE("mixed hit and miss count one failed cache copy even if the backend su
   REQUIRE(cudaGetDevice(&device) == cudaSuccess);
   cucascade::io::cache::fs_cache_test_access::detach_copy_lane(cache, stream.value(), device);
   if (fail_backend) { std::filesystem::resize_file(file.path(), chunk); }
-  CHECK_THROWS(fixture.context->device_read_async(*obj, 0, 2 * chunk, dst, stream).get());
+  CHECK_THROWS(
+    cucascade::io::sync_wait(fixture.context->device_read_async(*obj, 0, 2 * chunk, dst, stream)));
   auto const delta = fixture.context->attribution_snapshot() - before;
   CHECK(delta.cache_hit_bytes == 0);
   CHECK(delta.scan_backend_bytes() == (fail_backend ? 0 : chunk));
@@ -321,9 +322,8 @@ TEST_CASE("kvikio local provider file truncated after open fails cache fill clea
   CHECK_THROWS(reader->host_read(0, bytes, data.data()));
   CHECK_THROWS(reader->host_read(chunk, chunk, data.data()));
 
-  REQUIRE(
-    std::move(fixture->context->host_read_async_io(*object, 0, chunk / 2, data.data())).get() ==
-    chunk / 2);
+  REQUIRE(cucascade::io::sync_wait(
+            fixture->context->host_read_async_io(*object, 0, chunk / 2, data.data())) == chunk / 2);
   CHECK(holds_file_bytes(data.data(), 0, chunk / 2));
 
   reader.reset();
@@ -424,9 +424,10 @@ TEST_CASE("fs_cache default streams hold pins and future until event completion 
   gate.arm();
   gate.release_after(5s);
   REQUIRE(gate.wait_entered(5s));
-  auto fut = fixture->context->device_read_async(*obj, 0, chunk, dst, ::cuda::stream_ref{stream});
+  auto op = cucascade::test::start_sender(
+    fixture->context->device_read_async(*obj, 0, chunk, dst, ::cuda::stream_ref{stream}));
   std::this_thread::sleep_for(150ms);
-  CHECK_FALSE(fut.is_ready());
+  CHECK_FALSE(op.is_done());
   CHECK(chunks[0]->state.get_pin_count() >= 1);
 
   // A callback lane keyed only by the sentinel would retire at this point.
@@ -434,10 +435,10 @@ TEST_CASE("fs_cache default streams hold pins and future until event completion 
   gate.release();
   REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
   std::this_thread::sleep_for(50ms);
-  CHECK_FALSE(fut.is_ready());
+  CHECK_FALSE(op.is_done());
   CHECK(chunks[0]->state.get_pin_count() >= 1);
   access::set_event_query_override(cache, cudaSuccess);
-  REQUIRE(std::move(fut).get(5s) == chunk);
+  REQUIRE(op.wait_get(5s) == chunk);
   CHECK(chunks[0]->state.get_pin_count() == 0);
   std::vector<std::uint8_t> verify(chunk, 0);
   REQUIRE(cudaMemcpy(verify.data(), dst, chunk, cudaMemcpyDeviceToHost) == cudaSuccess);

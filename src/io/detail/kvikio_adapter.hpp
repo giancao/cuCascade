@@ -22,12 +22,15 @@
 // src/io/uring/kvikio_local_ioctx.cpp, src/io/rest/kvikio_rest_ioctx.cpp).
 // Hidden visibility keeps every private KvikIO symbol out of libcucascade_io.so.
 
-#include <cucascade/exec/semi_future.hpp>
 #include <cucascade/io/io_context.hpp>
+#include <cucascade/io/io_sender.hpp>
 #include <cucascade/io/types.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
 #include <cucascade/memory/lifetime_domain.hpp>
 
+#include <kvikio/shim/utils.hpp>
+#undef KVIKIO_EXPORT
+#define KVIKIO_EXPORT KVIKIO_HIDDEN
 #include <kvikio/experimental/io_context.hpp>
 
 #include <cuda.h>
@@ -114,7 +117,8 @@ void forward_kvikio_logs(char const* caller_tag) noexcept;
 /// exception types.
 [[nodiscard]] std::exception_ptr translate_exception(std::exception_ptr ep,
                                                      bool context_closed,
-                                                     char const* caller_tag) noexcept;
+                                                     char const* caller_tag,
+                                                     bool* closed_rejection = nullptr) noexcept;
 
 /// Intersect a candidate CPU list with the calling process's affinity mask.
 [[nodiscard]] std::vector<int> intersect_with_process_affinity(std::vector<int> const& requested,
@@ -211,9 +215,26 @@ class kvikio_io_object final : public io_object {
                                                        ioctx const* expected_owner,
                                                        char const* caller_tag);
 
-/// Prepare the failed result before invoking any rejection callbacks.
-[[nodiscard]] exec::semi_future<std::size_t> reject_mixed_readv(
-  std::vector<prepared_io_slice>& pending, std::exception_ptr error) noexcept;
+/// Provider lifecycle admission gate evaluated lazily inside @c batch_job::start().
+struct lifecycle_gate {
+  void* provider{nullptr};
+  /// Acquires a @c submission_tracker::scope and returns the active @c kx::IoContext
+  /// under the provider's lifecycle lock. Returns nullptr when rejected, setting
+  /// either @p out_closed or @p out_not_started.
+  std::shared_ptr<kx::IoContext> (*acquire)(void* provider,
+                                            submission_tracker::scope& out_scope,
+                                            bool& out_closed,
+                                            bool& out_not_started) noexcept {nullptr};
+  /// Optional post-acquire hook (e.g. REST staging contention telemetry).
+  void (*on_started)(void* provider, kx::IoContext const& ctx, bool has_pure_device) noexcept {
+    nullptr};
+};
+
+/// Prepare the failed inline error sender (0 heap allocations) and roll back
+/// every unsubmitted slice's completion callback.
+[[nodiscard]] bytes_sender reject_mixed_readv(std::vector<prepared_io_slice>& pending,
+                                              std::exception_ptr error,
+                                              bool is_canceled = false) noexcept;
 
 /// Shared synchronous host read through @p kx_ctx.
 /// Caller has already verified lifecycle state and obtained a live @p kx_ctx.
@@ -226,17 +247,17 @@ class kvikio_io_object final : public io_object {
                                         std::uint8_t* dst,
                                         char const* caller_tag);
 
-/// Shared asynchronous mixed host/device/cache-chunk read through @p kx_ctx.
-[[nodiscard]] exec::semi_future<std::size_t> submit_mixed_readv(
-  ioctx& owner,
-  std::shared_ptr<kx::IoContext> kx_ctx,
-  submission_tracker::scope&& submission,
-  std::atomic<bool> const& closed,
-  std::size_t staging_block_size,
-  bool has_device_staging,
-  io_object const& obj,
-  std::vector<prepared_io_slice>&& input_slices,
-  char const* caller_tag) noexcept;
+/// Construct a lazy asynchronous mixed host/device/cache-chunk read sender.
+/// Performs no KvikIO submission and acquires no @c submission_tracker::scope
+/// until @c start() is invoked.
+[[nodiscard]] bytes_sender make_mixed_readv_sender(ioctx& owner,
+                                                   lifecycle_gate gate,
+                                                   std::atomic<bool> const& closed,
+                                                   std::size_t staging_block_size,
+                                                   bool has_device_staging,
+                                                   io_object const& obj,
+                                                   std::vector<prepared_io_slice>&& input_slices,
+                                                   char const* caller_tag) noexcept;
 
 /// Shared counter for deferred destruction telemetry (used by test_hooks).
 void record_deferred_destroy() noexcept;

@@ -826,6 +826,16 @@ class semi_future {
 // ---------------------------------------------------------------------------
 // promise<value_t>
 
+namespace detail {
+
+[[nodiscard]] inline std::exception_ptr fallback_bad_alloc_ptr() noexcept
+{
+  static std::exception_ptr const k_bad_alloc = std::make_exception_ptr(std::bad_alloc{});
+  return k_bad_alloc;
+}
+
+}  // namespace detail
+
 template <class value_t>
 class promise {
  public:
@@ -836,12 +846,20 @@ class promise {
   promise(promise const&)                = delete;
   promise& operator=(promise const&)     = delete;
 
-  ~promise()
+  ~promise() noexcept
   {
-    // If the producer dropped the promise without satisfying it, surface a
-    // broken_promise_error to the consumer.
-    if (_core && !_core->ready()) {
-      _core->set_try(try_t<value_t>(std::make_exception_ptr(broken_promise_error())));
+    // If a consumer retrieved the semi_future (or installed a push-mode callback)
+    // and the producer dropped the promise without satisfying it, surface a
+    // broken_promise_error (or pre-warmed bad_alloc fallback under OOM).
+    if (_core && _retrieved && !_core->ready()) {
+      std::exception_ptr err;
+      try {
+        err = std::make_exception_ptr(broken_promise_error());
+      } catch (...) {
+        err = std::current_exception();
+      }
+      if (!err) { err = detail::fallback_bad_alloc_ptr(); }
+      _core->set_try(try_t<value_t>(std::move(err)));
     }
   }
 
@@ -849,8 +867,9 @@ class promise {
   {
     if (_retrieved) { throw future_already_retrieved_error(); }
     if (!_core) { throw promise_already_satisfied_error(); }
+    auto leaf  = std::make_unique<detail::leaf_state<value_t>>(_core);
     _retrieved = true;
-    return semi_future<value_t>(std::make_unique<detail::leaf_state<value_t>>(_core));
+    return semi_future<value_t>(std::move(leaf));
   }
 
   // Convenience: get a future<value_t, exec_t> directly, bound to `exe`.

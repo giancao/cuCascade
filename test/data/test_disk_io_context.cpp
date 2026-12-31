@@ -27,7 +27,6 @@
 #include <cucascade/cudf/host_data_representation.hpp>
 #include <cucascade/data/disk_data_representation.hpp>
 #include <cucascade/data/representation_converter.hpp>
-#include <cucascade/exec/semi_future.hpp>
 #include <cucascade/io/config.hpp>
 #ifdef CUCASCADE_HAS_CUFILE
 #include <cucascade/io/cufile/cufile_api.hpp>
@@ -243,10 +242,10 @@ class failing_write_ioctx final : public io::ioctx {
   {
     throw std::runtime_error("failing_write_ioctx: no reads");
   }
-  exec::semi_future<std::size_t> mixed_readv_async_io(
-    io::io_object const&, std::vector<io::prepared_io_slice>&&) noexcept override
+  io::bytes_sender mixed_readv_async_io(io::io_object const&,
+                                        std::vector<io::prepared_io_slice>&&) noexcept override
   {
-    return exec::make_semi_future<std::size_t>(
+    return io::detail::make_error_sender<std::size_t>(
       std::make_exception_ptr(std::runtime_error("failing_write_ioctx: no reads")));
   }
 

@@ -60,6 +60,25 @@ static_assert(std::atomic<cudaError_t>::is_always_lock_free);
 namespace detail {
 struct device_lanes;
 
+[[nodiscard]] inline int tail_status_priority(cudaError_t status) noexcept
+{
+  if (status == cudaSuccess || status == cudaErrorNotReady) { return 0; }
+  if (cucascade::terminal_cuda_status(status)) { return 3; }
+  if (status == cudaErrorECCUncorrectable || status == cudaErrorContextIsDestroyed ||
+      status == cudaErrorUnknown) {
+    return 2;
+  }
+  return 1;
+}
+
+[[nodiscard]] inline cudaError_t merge_tail_status(cudaError_t current,
+                                                   cudaError_t candidate) noexcept
+{
+  if (candidate == cudaSuccess || candidate == cudaErrorNotReady) { return current; }
+  if (tail_status_priority(candidate) > tail_status_priority(current)) { return candidate; }
+  return current;
+}
+
 // Deterministic error/lifetime tests can substitute this small runtime seam.
 // An alternative must obey CUDA's exactly-once, in-stream callback ordering.
 struct completion_cuda_api {
@@ -305,7 +324,8 @@ class retire_lane {
       if (!detached_) {
         result = api_.synchronize(stream_);
         if (result != cudaSuccess) { remember_host_error(result); }
-        if (result == cudaSuccess && enqueue_error_.load() != cudaSuccess) {
+        if (result == cudaSuccess &&
+            enqueue_error_.load(std::memory_order_acquire) != cudaSuccess) {
           recovered_.store(submitted_, std::memory_order_release);
         }
       }
@@ -362,12 +382,18 @@ class retire_lane {
     }
     const auto bad           = slot_.first_failed.load(std::memory_order_acquire);
     const auto device_error  = slot_.first_error.load(std::memory_order_relaxed);
-    const auto install_error = enqueue_error_.load(std::memory_order_acquire);
+    const auto failed_ticket = failed_enqueue_ticket_.load(std::memory_order_relaxed);
+    auto tail_status         = enqueue_error_.load(std::memory_order_acquire);
+    // Installation failure closes the lane, so only the last ticket can be missing.
+    // Consume its cache-specific status once, after all installed callbacks have drained.
+    // Keep the original public enqueue_error() intact even after successful quiesce().
+    if (!ready.empty() && ready.back().ticket == failed_ticket) {
+      tail_status = detail::merge_tail_status(
+        tail_status, missing_tail_.exchange(cudaSuccess, std::memory_order_acq_rel));
+    }
     for (auto& entry : ready) {
       auto status = entry.ticket >= bad ? device_error : cudaSuccess;
-      if (entry.ticket == failed_enqueue_ticket_.load(std::memory_order_relaxed)) {
-        status = install_error;
-      }
+      if (entry.ticket == failed_ticket) { status = tail_status; }
       entry.fn(force ? error : status);
     }
     const auto count = ready.size();
@@ -406,9 +432,10 @@ class retire_lane {
     enqueue_error_.store(error, std::memory_order_release);
     failed_enqueue_ticket_.store(ticket, std::memory_order_relaxed);
     const auto sync_error = api_.synchronize(stream_);
-    remember_host_error(sync_error == cudaSuccess ? error : sync_error);
+    const auto report     = sync_error == cudaSuccess ? error : sync_error;
+    remember_host_error(report);
     if (sync_error == cudaSuccess) { recovered_.store(ticket, std::memory_order_release); }
-    return sync_error == cudaSuccess ? error : sync_error;
+    return report;
   }
 
   completion_slot slot_;
@@ -632,7 +659,16 @@ struct detail::device_lanes {
   static void publish_failure(retire_lane& lane, cudaError_t status) noexcept
   {
     if (lane.recovered_.load(std::memory_order_acquire) == 0) {
-      lane.missing_tail_.store(status, std::memory_order_release);
+      auto const candidate = detail::merge_tail_status(lane.enqueue_error(), status);
+      auto cur             = lane.missing_tail_.load(std::memory_order_acquire);
+      for (;;) {
+        auto const next = detail::merge_tail_status(cur, candidate);
+        if (next == cur) { break; }
+        if (lane.missing_tail_.compare_exchange_weak(
+              cur, next, std::memory_order_release, std::memory_order_acquire)) {
+          break;
+        }
+      }
     }
   }
 
@@ -686,24 +722,21 @@ struct detail::device_lanes {
       }
       auto const current_status = lane.missing_tail_.load(std::memory_order_acquire);
       if (current_status != cudaSuccess && lane.oldest_pending_locked() == ticket) {
-        cudaError_t retire_status = current_status;
-        bool dma_stopped          = cucascade::terminal_cuda_status(current_status);
-        if (!dma_stopped && cucascade::terminal_cuda_status(lane.enqueue_error())) {
-          dma_stopped   = true;
-          retire_status = lane.enqueue_error();
-        }
+        cudaError_t retire_status = detail::merge_tail_status(current_status, lane.enqueue_error());
+        bool dma_stopped          = cucascade::terminal_cuda_status(retire_status);
         if (!dma_stopped) {
           auto const q = poll_tail_stream(lane);
           if (q == cudaSuccess) {
             dma_stopped = true;
-          } else if (cucascade::terminal_cuda_status(q)) {
-            dma_stopped   = true;
-            retire_status = q;
+          } else if (q != cudaErrorNotReady) {
+            retire_status = detail::merge_tail_status(retire_status, q);
+            if (cucascade::terminal_cuda_status(q)) { dma_stopped = true; }
           }
         }
         if (dma_stopped) {
-          lane.missing_tail_.store(cudaSuccess, std::memory_order_release);
           retired += lane.drain_owned(ticket, true, retire_status);
+        } else if (retire_status != current_status) {
+          lane.missing_tail_.store(retire_status, std::memory_order_release);
         }
       }
       lane.release_drainer();

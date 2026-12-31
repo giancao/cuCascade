@@ -19,10 +19,10 @@
 #pragma once
 
 #include <cucascade/cuda/stream.hpp>
-#include <cucascade/exec/semi_future.hpp>
 #include <cucascade/io/cache/config.hpp>
 #include <cucascade/io/cache/metadata_store.hpp>
 #include <cucascade/io/io_attribution.hpp>
+#include <cucascade/io/io_sender.hpp>
 #include <cucascade/io/rest/footer_types.hpp>
 #include <cucascade/io/rest/s3/list_parser.hpp>
 #include <cucascade/io/types.hpp>
@@ -44,23 +44,11 @@
 namespace cucascade::io {
 
 namespace detail {
-/// Thread-local depth counter shared across @c cucascade_io translation units so
-/// dropping the final @c std::shared_ptr to an @c ioctx inside a reactor worker,
-/// synchronous submission frame, or @c fs_cache completion waiter defers teardown
-/// off-stack instead of self-joining or deadlocking on @c drain_inflight_io().
-[[nodiscard]] std::size_t& defer_destroy_scope_depth() noexcept;
-
-struct defer_destroy_scope {
-  defer_destroy_scope() noexcept { ++defer_destroy_scope_depth(); }
-  ~defer_destroy_scope() noexcept { --defer_destroy_scope_depth(); }
-  defer_destroy_scope(defer_destroy_scope const&)            = delete;
-  defer_destroy_scope& operator=(defer_destroy_scope const&) = delete;
+struct ioctx_access;
+// Internal admission signal. Construct diagnostics only after recording cancellation.
+struct closed_read {
+  char const* message;
 };
-
-[[nodiscard]] inline bool in_defer_destroy_scope() noexcept
-{
-  return defer_destroy_scope_depth() > 0;
-}
 }  // namespace detail
 
 enum class io_context_type { uring, restful, s3rdma, cufile };
@@ -102,15 +90,14 @@ namespace cucascade::io {
  * Holds resources that are shared across all datasources (cache, reactor
  * threads, ...). Extend this class to provide a concrete I/O backend.
  *
- * @warning A transfer's future settles on a reactor's worker thread, so a
- *          continuation that runs inline there (e.g. through
- *          @c exec::inline_executor) may drop the last reference to the ioctx.
- *          A worker cannot join itself: a @c templated_ioctx destroyed there
- *          leaves its reactors to a detached thread that joins and destroys
- *          them, so whatever they borrow must outlive them, and an armed
- *          prefetching cache must already be shut down (see
- *          @ref shutdown_cache).  Keeping a reference elsewhere until the
- *          continuation has run avoids both.
+ * @warning A sender may complete inline or on an I/O worker. Keep an external
+ *          owner of a native context through start and all completion callbacks.
+ *          KvikIO providers can defer final destruction and reentrant shutdown.
+ *          Never call shutdown_cache() or pre_destroy() from a callback that
+ *          their drain must wait for.
+ *
+ * Device resolution and per-thread default stream ordering use the thread
+ * calling start(), even when another thread created or connected the sender.
  */
 class ioctx : public std::enable_shared_from_this<ioctx> {
  public:
@@ -388,7 +375,8 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   // through to the backend primitives (*_io below).  @p handle is the scan's
   // cache_handle (from a prior fadvise/insert), passed as a raw pointer
   // so the cache can consume/observe it; it may be null when the caller made
-  // no prefetch reservation.  All async variants return @c exec::semi_future.
+  // no prefetch reservation. For async reads keep a non-null handle valid
+  // at the same address until start() returns.
   //
   // @p priority picks the reactor queue tier (see @ref io_priority).  Left at
   // @c automatic, every read goes high (demand); only an explicit @c low
@@ -405,22 +393,22 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
                    cache::cache_handle* handle = nullptr,
                    io_priority priority        = io_priority::automatic);
 
-  [[nodiscard]] exec::semi_future<size_t> host_read_async(
+  [[nodiscard]] bytes_sender host_read_async(
     const io_object& obj,
     size_t offset,
     size_t size,
     uint8_t* dst,
     cache::cache_handle* handle = nullptr,
-    io_priority priority        = io_priority::automatic);
+    io_priority priority        = io_priority::automatic) noexcept;
 
-  [[nodiscard]] exec::semi_future<size_t> device_read_async(
+  [[nodiscard]] bytes_sender device_read_async(
     const io_object& obj,
     size_t offset,
     size_t size,
     uint8_t* dst,
     ::cuda::stream_ref stream,
     cache::cache_handle* handle = nullptr,
-    io_priority priority        = io_priority::automatic);
+    io_priority priority        = io_priority::automatic) noexcept;
 
   // -- Writes -------------------------------------------------------------------
   //
@@ -458,11 +446,11 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   //    operation of the request has stopped touching the source and the file;
   //    bytes already written stay written.
   //  - SOURCE LIFETIME: a source buffer must stay valid and unmodified until
-  //    the future resolves.  A device source is copied on @p stream when the
+  //    the sender settles.  A device source is copied on @p stream when the
   //    backend starts the write, so the write observes all work enqueued on
-  //    @p stream before the call (and possibly work enqueued after it); in
+  //    @p stream before start (and possibly work enqueued after it); in
   //    particular do not release the source with a stream-ordered free before
-  //    the future resolved.  No buffer registration is required.
+  //    the sender settles.  No buffer registration is required.
   //  - Concurrent writes to disjoint ranges are safe, also when they share a
   //    block or page.  Overlapping writes in flight together, or reads of a
   //    range being written, give unspecified bytes; the segments of one vector
@@ -479,7 +467,7 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
                          std::size_t size,
                          const std::uint8_t* src);
 
-  [[nodiscard]] exec::semi_future<std::size_t> host_write_async(
+  [[nodiscard]] bytes_sender host_write_async(
     const io_object& obj,
     std::size_t offset,
     std::size_t size,
@@ -489,7 +477,7 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   /// Write @p size bytes of device memory @p src (stream-ordered on @p stream,
   /// see SOURCE LIFETIME above) at @p offset. A null @p stream is the legacy
   /// default stream.
-  [[nodiscard]] exec::semi_future<std::size_t> device_write_async(
+  [[nodiscard]] bytes_sender device_write_async(
     const io_object& obj,
     std::size_t offset,
     std::size_t size,
@@ -498,50 +486,50 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
     io_priority priority = io_priority::automatic) noexcept;
 
   /// Vectored host write: every segment's @c src is host memory.
-  [[nodiscard]] exec::semi_future<std::size_t> host_writev_async(
+  [[nodiscard]] bytes_sender host_writev_async(
     const io_object& obj,
     std::span<const write_slice> slices,
     io_priority priority = io_priority::automatic) noexcept;
 
   /// Vectored device write: every segment's @c src is device memory, read in
   /// stream order on @p stream. A null @p stream is the legacy default stream.
-  [[nodiscard]] exec::semi_future<std::size_t> device_writev_async(
+  [[nodiscard]] bytes_sender device_writev_async(
     const io_object& obj,
     std::span<const write_slice> slices,
     ::cuda::stream_ref stream,
     io_priority priority = io_priority::automatic) noexcept;
 
-  /// Host and device segments in one request (one future); the device
+  /// Host and device segments in one request (one sender); the device
   /// segments are read in stream order on @p stream.  No segment may overlap
   /// another, host or device. A null @p stream is the legacy default stream.
-  [[nodiscard]] exec::semi_future<std::size_t> mixed_writev_async(
+  [[nodiscard]] bytes_sender mixed_writev_async(
     const io_object& obj,
     std::span<const write_slice> host_slices,
     std::span<const write_slice> device_slices,
     ::cuda::stream_ref stream,
     io_priority priority = io_priority::automatic) noexcept;
 
-  /// Make every write whose future resolved before this call durable
+  /// Make every write whose sender completed before this call durable
   /// (@c fdatasync for local files), on the calling thread.  Writes still in
   /// flight are not covered.  @throws on any error.
   void flush(const io_object& obj);
 
   /// Asynchronous @ref flush, executed by a reactor.
-  [[nodiscard]] exec::semi_future<void> flush_async(
-    const io_object& obj, io_priority priority = io_priority::automatic) noexcept;
+  [[nodiscard]] done_sender flush_async(const io_object& obj,
+                                        io_priority priority = io_priority::automatic) noexcept;
 
   // -- Backend primitives (cache-unaware) ----------------------------------------
 
   virtual size_t host_read_io(const io_object& obj, size_t offset, size_t size, uint8_t* dst) = 0;
 
-  virtual exec::semi_future<size_t> host_read_async_io(
+  [[nodiscard]] virtual bytes_sender host_read_async_io(
     const io_object& obj,
     size_t offset,
     size_t size,
     uint8_t* dst,
     io_priority priority = io_priority::automatic) noexcept;
 
-  virtual exec::semi_future<size_t> device_read_async_io(
+  [[nodiscard]] virtual bytes_sender device_read_async_io(
     const io_object& obj,
     size_t offset,
     size_t size,
@@ -549,14 +537,14 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
     ::cuda::stream_ref stream,
     io_priority priority = io_priority::automatic) noexcept;
 
-  virtual exec::semi_future<size_t> host_readv_async_io(
+  [[nodiscard]] virtual bytes_sender host_readv_async_io(
     const io_object& obj,
     std::span<const slice> slices,
     io_priority priority = io_priority::automatic) noexcept;
 
   /// Read every slice of @p slices into its device destination, ordered after
-  /// the work queued on @p stream before the call. A null @p stream is the
-  /// legacy default stream. The future resolves to the
+  /// the work queued on @p stream before start. A null @p stream is the
+  /// legacy default stream. The sender resolves to the
   /// total bytes read: each slice is clamped to EOF, the size recorded on @p obj
   /// (a slice starting past it reads 0 bytes), and every clamped byte is
   /// delivered -- a file that shrank below that size after the open fails the
@@ -565,11 +553,11 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   /// of @c std::errc::io_error; another backend may report its own exception type).
   /// It settles only once every
   /// slice has stopped touching its destination -- a failed or cancelled slice
-  /// does not settle the future while a sibling is still writing.  On success
+  /// does not settle the sender while a sibling is still writing.  On success
   /// the bytes are in place: no further synchronization of @p stream is needed
   /// to finish the read (ordering later consumer work is the caller's
-  /// business).  The destinations must stay valid until the future settles.
-  virtual exec::semi_future<size_t> device_readv_async_io(
+  /// business).  The destinations must stay valid until the sender settles.
+  [[nodiscard]] virtual bytes_sender device_readv_async_io(
     const io_object& obj,
     std::span<const slice> slices,
     ::cuda::stream_ref stream,
@@ -585,10 +573,10 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   /// e.g. from `fs_cache` / `fixed_size_host_memory_resource` with
   /// `make_portable = true`). Passing pageable host memory on a dual-target
   /// slice is rejected on the KvikIO backend with @c std::invalid_argument.
-  virtual exec::semi_future<size_t> mixed_readv_async_io(
+  [[nodiscard]] virtual bytes_sender mixed_readv_async_io(
     const io_object& obj, std::vector<prepared_io_slice>&& slices) noexcept = 0;
 
-  exec::semi_future<size_t> host_device_readv_async_io(
+  [[nodiscard]] bytes_sender host_device_readv_async_io(
     const io_object& obj, std::vector<prepared_io_slice>&& slices) noexcept
   {
     return mixed_readv_async_io(obj, std::move(slices));
@@ -605,11 +593,11 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   /// builds write slices (@c make_host_write_slice / @c make_device_write_slice)
   /// and forwards here.  An implementation validates them with
   /// @c validate_write_slices.  The default resolves with
-  /// @c not_implemented_error.  Contract: the returned future must resolve
+  /// @c not_implemented_error.  Contract: the returned sender must settle
   /// before this ioctx is destroyed (the front end's completion pass touches
   /// its metadata store) -- reactor-backed contexts join their reactors in
   /// their destructor, eager ones resolve before returning.
-  virtual exec::semi_future<std::size_t> mixed_writev_async_io(
+  [[nodiscard]] virtual bytes_sender mixed_writev_async_io(
     const io_object& obj, std::vector<prepared_io_slice>&& slices) noexcept;
 
   /// Backend hook behind @ref flush.  The default throws
@@ -618,8 +606,8 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
 
   /// Backend hook behind @ref flush_async.  The default resolves with
   /// @c not_implemented_error.
-  virtual exec::semi_future<void> flush_async_io(const io_object& obj,
-                                                 io_priority priority) noexcept;
+  [[nodiscard]] virtual done_sender flush_async_io(const io_object& obj,
+                                                   io_priority priority) noexcept;
 
   bool can_use_fs_cache() const noexcept
   {
@@ -666,6 +654,15 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   [[nodiscard]] virtual std::size_t footer_stash_reserved_peak_bytes() const noexcept { return 0; }
 
  protected:
+  /// True only for providers backed by a deferred-destroy reaper (KvikIO local/REST) where a
+  /// completion callback may drop the final @c std::shared_ptr<ioctx>. Native @c templated_ioctx
+  /// returns false and relies on external owner keepalive.
+  [[nodiscard]] virtual bool supports_deferred_destroy() const noexcept { return false; }
+
+  /// Weak view of the most recently initialized @c fs_cache (updated only on successful
+  /// @ref initialize_cache, never mutated by @ref shutdown_cache).
+  [[nodiscard]] std::weak_ptr<cache::fs_cache> cache_weak() const noexcept { return _cache_weak; }
+
   /// Optional backend admission check run on cache-hit fast paths that bypass
   /// @c *_io hooks.  Throw to reject @p obj or a closed context.
   virtual void validate_read_admission(io_object const& /*obj*/) const {}
@@ -699,11 +696,16 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
   virtual std::shared_ptr<io_object> create_io_object_for_write(std::string path,
                                                                 write_open_options options);
 
-  /// Owned by this ioctx.  Built by @ref initialize_cache, destroyed
+  /// Owned by this ioctx.  Built by @ref initialize_cache, shut down and released
   /// by @ref shutdown_cache (or the ioctx destructor as a safety net,
   /// though callers are expected to drive the lifecycle explicitly so
   /// reactors stay alive while workers drain).
-  std::unique_ptr<cache::fs_cache> _cache;
+  std::shared_ptr<cache::fs_cache> _cache;
+
+  /// Weak view updated only on successful @ref initialize_cache (never modified by
+  /// @ref shutdown_cache) so lazy operations starting concurrently with cache shutdown can safely
+  /// lock without racing on @c _cache.
+  std::weak_ptr<cache::fs_cache> _cache_weak;
 
   /// Independent of the prefetching machinery — exposed via @c metadata_store().  Shared with
   /// the completions of asynchronous writes, which can outlive the ioctx (see
@@ -716,17 +718,18 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
 
  private:
   friend class cache::fs_cache;
+  friend struct detail::ioctx_access;
   // Check backend admission on paths that can finish without calling the backend.
   [[nodiscard]] std::exception_ptr read_admission_error(io_object const& obj) const noexcept;
 
   /// Shared body of the asynchronous write forms: validate, build the write
-  /// slices, invalidate the object's path, dispatch to @ref mixed_writev_async_io
-  /// and invalidate again once the write settled.
-  exec::semi_future<std::size_t> submit_write(const io_object& obj,
-                                              std::span<const write_slice> host_slices,
-                                              std::span<const write_slice> device_slices,
-                                              ::cuda::stream_ref stream,
-                                              io_priority priority) noexcept;
+  /// slices, dispatch lazily to @ref mixed_writev_async_io, and run two-pass
+  /// cache/metadata invalidation around the write on start/completion.
+  [[nodiscard]] bytes_sender submit_write(const io_object& obj,
+                                          std::span<const write_slice> host_slices,
+                                          std::span<const write_slice> device_slices,
+                                          ::cuda::stream_ref stream,
+                                          io_priority priority) noexcept;
 
   /// Drop what the prefetching cache (when attached) and the metadata store
   /// hold for @p object_path.

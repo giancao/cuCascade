@@ -16,9 +16,9 @@
  * limitations under the License.
  */
 
+#include "io/detail/io_event.hpp"
 #include "io/detail/local_descriptor.hpp"
 
-#include <cucascade/cuda/event.hpp>
 #include <cucascade/error.hpp>
 #include <cucascade/exec/thread_util.hpp>
 #include <cucascade/io/cache/types.hpp>
@@ -74,6 +74,7 @@ std::atomic<bool> fail_copy_event_record{false};
 /// the stream it runs on, takes instead of the real one; cudaSuccess for none.
 std::atomic<int> copy_event_query_failure{cudaSuccess};
 std::atomic<int> copy_stream_query_failure{cudaSuccess};
+std::atomic<bool> stream_fault_observed{false};
 
 /// @p real, or the status a test injects instead (see detail::fail_copy_queries_for_testing).
 [[nodiscard]] cudaError_t injected_or(cudaError_t real, std::atomic<int> const& injected) noexcept
@@ -95,7 +96,9 @@ std::atomic<int> copy_stream_query_failure{cudaSuccess};
 [[nodiscard]] cudaError_t synchronize_copy_stream(cudaStream_t stream) noexcept
 {
   auto const status = copy_stream_query_failure.load(std::memory_order_relaxed);
-  return status != cudaSuccess ? static_cast<cudaError_t>(status) : cudaStreamSynchronize(stream);
+  if (status == cudaSuccess) { return cudaStreamSynchronize(stream); }
+  stream_fault_observed.store(true, std::memory_order_release);
+  return static_cast<cudaError_t>(status);
 }
 
 // Staging geometry: the reactor stages through whole host-resource blocks, so the slot
@@ -279,16 +282,18 @@ struct io_slot {
   slot_state state{slot_state::idle};
   std::unique_ptr<uring_io_op> op;
   std::vector<iovec> resume_iovecs;
-  std::unique_ptr<cucascade::cuda::cuda_event> copy_event;
+  std::unique_ptr<io::detail::io_event> copy_event;
   int event_device{-1};
+  cudaError_t copy_fatal_status{cudaSuccess};
 
   void reset() noexcept
   {
     op.reset();
     resume_iovecs.clear();
-    bytes_read = 0;
-    used_fixed = false;
-    state      = slot_state::idle;
+    bytes_read        = 0;
+    used_fixed        = false;
+    state             = slot_state::idle;
+    copy_fatal_status = cudaSuccess;
   }
 
   void prepare_remaining_iovecs()
@@ -1127,7 +1132,7 @@ void uring_reactor::worker_loop(std::stop_token const& stop_token, std::promise<
         !cucascade::exec::thread_util::narrow_current_thread_affinity(_placement.cpus)) {
       CUCASCADE_LOG_WARN("uring_reactor {}: cannot pin the worker to its CPUs", _tname);
     }
-    if (_placement.device >= 0) { CUCASCADE_CUDA_TRY(cudaSetDevice(_placement.device)); }
+    if (_placement.device >= 0) { io::detail::check_cuda_status(cudaSetDevice(_placement.device)); }
 
     // A host-only reactor has no staging blocks: its slots only bound the
     // operations in flight, and no buffers are registered.
@@ -1169,11 +1174,11 @@ void uring_reactor::worker_loop(std::stop_token const& stop_token, std::promise<
       std::shared_ptr<grouped_coordinator> coordinator;
       prepared_io_slice slice;
       /// Back in @c idle_gates once the write leaves @c gated.
-      std::shared_ptr<cucascade::cuda::cuda_event> ready;
+      std::shared_ptr<io::detail::io_event> ready;
     };
     // The events of gated writes that have left, by device, for the next ones:
     // a gate is recycled, not created per write.
-    std::unordered_map<int, std::vector<std::unique_ptr<cucascade::cuda::cuda_event>>> idle_gates;
+    std::unordered_map<int, std::vector<std::unique_ptr<io::detail::io_event>>> idle_gates;
     std::vector<gated_write> gated;
     std::unique_ptr<grouped_io_request> active;
     // A low-priority request set aside, part-expanded, while high requests run.
@@ -1299,20 +1304,44 @@ void uring_reactor::worker_loop(std::stop_token const& stop_token, std::promise<
       reset_slot(slot);
     };
 
-    // Where the copy of @p slot stands: cudaSuccess once it is done, cudaErrorNotReady while it
-    // may still run, else the status that put the GPU's context out of service.
+    auto select_copy_device = [](int device, int& previous) noexcept {
+      auto const status = cudaGetDevice(&previous);
+      return status == cudaSuccess && previous != device ? cudaSetDevice(device) : status;
+    };
+
+    auto remember_fatal = [](cudaError_t& first, cudaError_t status) noexcept {
+      if (first == cudaSuccess && io::detail::fatal_io_status(status)) { first = status; }
+    };
+
+    // Where the copy of @p slot stands: cudaSuccess once it is done (or the first fatal status
+    // recorded on its stream once DMA is proven stopped), cudaErrorNotReady while it may still
+    // run, else the status that put the GPU's context out of service.
     // cudaEventQuery also reports errors of earlier asynchronous work, so an error of the event
     // does not say the copy is done, nor that it failed: the stream it runs on is asked instead.
     auto copy_status = [&](io_slot& slot) noexcept -> cudaError_t {
       auto status = injected_or(slot.copy_event->query_raw_status(), copy_event_query_failure);
-      if (status == cudaSuccess || status == cudaErrorNotReady) return status;
-      rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{slot.event_device}};
+      if (status == cudaSuccess) {
+        return slot.copy_fatal_status != cudaSuccess ? slot.copy_fatal_status : cudaSuccess;
+      }
+      if (status == cudaErrorNotReady) return status;
+      int prev_device     = -1;
+      auto const selected = select_copy_device(slot.event_device, prev_device);
+      if (selected != cudaSuccess) {
+        remember_fatal(slot.copy_fatal_status, selected);
+        std::ignore = cudaGetLastError();
+        return cudaErrorNotReady;
+      }
       status = injected_or(cudaStreamQuery(slot.op->request.device_copy->d_buffer.stream.get()),
                            copy_stream_query_failure);
-      if (status == cudaSuccess || status == cudaErrorNotReady ||
-          cucascade::terminal_cuda_status(status)) {
-        return status;
+      if (prev_device != slot.event_device) { std::ignore = cudaSetDevice(prev_device); }
+      if (status == cudaSuccess) {
+        return slot.copy_fatal_status != cudaSuccess ? slot.copy_fatal_status : cudaSuccess;
       }
+      if (status == cudaErrorNotReady) return status;
+      if (cucascade::terminal_cuda_status(status)) {
+        return slot.copy_fatal_status != cudaSuccess ? slot.copy_fatal_status : status;
+      }
+      remember_fatal(slot.copy_fatal_status, status);
       // Not shown done, and the context is not shown out of service: the copy may still read or
       // write the slot's staging and the caller's buffer, so both stay its own.  Keep watching.
       std::ignore = cudaGetLastError();
@@ -1330,18 +1359,45 @@ void uring_reactor::worker_loop(std::stop_token const& stop_token, std::promise<
       return status;
     };
 
+    auto merge_copy_status = [](cudaError_t primary, cudaError_t drained) noexcept -> cudaError_t {
+      if (cucascade::io::detail::fatal_io_status(primary)) return primary;
+      if (cucascade::io::detail::fatal_io_status(drained)) return drained;
+      return primary != cudaSuccess ? primary : drained;
+    };
+
     // Wait for the work queued on @p stream, where a copy that failed to start may have queued
     // part of itself, before its buffers are released.  cudaStreamSynchronize also returns errors
     // of earlier asynchronous work, so one that does not put the context out of service does not
-    // show the stream drained: the stream is asked until it does.
-    auto drain_stream = [&](cudaStream_t stream) noexcept {
-      auto status = synchronize_copy_stream(stream);
+    // show the stream drained: the stream is asked until it does.  Returns the first fatal status
+    // observed during drain (or the terminal status), or cudaSuccess when drained cleanly.
+    auto drain_stream = [&](cudaStream_t stream) noexcept -> cudaError_t {
+      cudaError_t recorded_fatal = cudaSuccess;
+      auto status                = synchronize_copy_stream(stream);
       while (status != cudaSuccess && !cucascade::terminal_cuda_status(status)) {
+        remember_fatal(recorded_fatal, status);
         std::ignore = cudaGetLastError();
         std::this_thread::sleep_for(POLL_INTERVAL);
         status = injected_or(cudaStreamQuery(stream), copy_stream_query_failure);
       }
+      remember_fatal(recorded_fatal, status);
       std::ignore = cudaGetLastError();
+      return recorded_fatal != cudaSuccess ? recorded_fatal : status;
+    };
+
+    auto drain_stream_on_device = [&](int dev, cudaStream_t stream) noexcept -> cudaError_t {
+      int prev_device            = -1;
+      cudaError_t recorded_fatal = cudaSuccess;
+      for (;;) {
+        auto const selected = select_copy_device(dev, prev_device);
+        if (selected == cudaSuccess) break;
+        // A device-selection error cannot prove that this stream stopped.
+        remember_fatal(recorded_fatal, selected);
+        std::ignore = cudaGetLastError();
+        std::this_thread::sleep_for(POLL_INTERVAL);
+      }
+      auto const st = drain_stream(stream);
+      if (prev_device != dev) { std::ignore = cudaSetDevice(prev_device); }
+      return merge_copy_status(recorded_fatal, st);
     };
 
     auto start_device_copy = [&](io_slot& slot) noexcept {
@@ -1355,28 +1411,51 @@ void uring_reactor::worker_loop(std::stop_token const& stop_token, std::promise<
         }
       }
 
+      auto const stream = copy.d_buffer.stream.get();
+      bool attempted    = false;
       try {
         rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{device}};
         if (slot.copy_event == nullptr || slot.event_device != device) {
-          slot.copy_event   = std::make_unique<cucascade::cuda::cuda_event>(cudaEventDisableTiming);
+          slot.copy_event   = std::make_unique<io::detail::io_event>(cudaEventDisableTiming);
           slot.event_device = device;
         }
-        auto const stream = copy.d_buffer.stream.get();
-        auto status       = copy.copy_async(slot.op->request.io_rng, slot.op->request.iovecs);
+        auto const submit =
+          copy.copy_async_detailed(slot.op->request.io_rng, slot.op->request.iovecs);
+        attempted = submit.attempted;
+        if (submit.host_error) {
+          if (attempted) {
+            auto const drained = drain_stream(stream);
+            if (cucascade::io::detail::fatal_io_status(drained)) {
+              settle_slot_error(slot, drained, true);
+              return;
+            }
+          }
+          settle_slot_error(slot, submit.host_error, true);
+          return;
+        }
+        auto status = submit.status;
         if (status == cudaSuccess) status = record_copy_event(slot.copy_event->get(), stream);
         if (status != cudaSuccess) {
           // Some copies may already be queued on the caller's stream (copy_async
           // can fail part-way, or only the event record failed): they still read
           // the staging block and write the destination, so wait for them before
           // the slot (and its staging) is released and the request settles.
-          drain_stream(stream);
+          if (attempted) { status = merge_copy_status(status, drain_stream(stream)); }
           settle_slot_error(slot, status, true);
           return;
         }
         slot.state = slot_state::copying;
         copying.push_back(slot.index);
       } catch (...) {
-        settle_slot_error(slot, std::current_exception(), true);
+        auto err = std::current_exception();
+        if (attempted) {
+          auto const drained = drain_stream_on_device(device, stream);
+          if (cucascade::io::detail::fatal_io_status(drained)) {
+            settle_slot_error(slot, drained, true);
+            return;
+          }
+        }
+        settle_slot_error(slot, err, true);
       }
     };
 
@@ -1602,19 +1681,34 @@ void uring_reactor::worker_loop(std::stop_token const& stop_token, std::promise<
           return;
         }
       }
+      auto const stream = copy.d_buffer.stream.get();
+      bool attempted    = false;
       try {
         rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{device}};
         if (slot.copy_event == nullptr || slot.event_device != device) {
-          slot.copy_event   = std::make_unique<cucascade::cuda::cuda_event>(cudaEventDisableTiming);
+          slot.copy_event   = std::make_unique<io::detail::io_event>(cudaEventDisableTiming);
           slot.event_device = device;
         }
-        auto const stream = copy.d_buffer.stream.get();
-        auto status = copy.copy_to_host_async(slot.op->request.io_rng, slot.op->request.iovecs);
+        auto const submit =
+          copy.copy_to_host_async_detailed(slot.op->request.io_rng, slot.op->request.iovecs);
+        attempted = submit.attempted;
+        if (submit.host_error) {
+          if (attempted) {
+            auto const drained = drain_stream(stream);
+            if (cucascade::io::detail::fatal_io_status(drained)) {
+              settle_slot_error(slot, drained);
+              return;
+            }
+          }
+          settle_slot_error(slot, submit.host_error);
+          return;
+        }
+        auto status = submit.status;
         if (status == cudaSuccess) status = record_copy_event(slot.copy_event->get(), stream);
         if (status != cudaSuccess) {
           // Part of the copy may already be queued into the staging blocks: let
           // the stream pass it before the blocks go back to the pool.
-          drain_stream(stream);
+          if (attempted) { status = merge_copy_status(status, drain_stream(stream)); }
           settle_slot_error(slot, status);
           return;
         }
@@ -1622,8 +1716,15 @@ void uring_reactor::worker_loop(std::stop_token const& stop_token, std::promise<
         staging.push_back(slot.index);
         _queued_bytes.fetch_add(slot.op->request.io_rng.size, std::memory_order_relaxed);
       } catch (...) {
-        drain_stream(copy.d_buffer.stream.get());
-        settle_slot_error(slot, std::current_exception());
+        auto err = std::current_exception();
+        if (attempted) {
+          auto const drained = drain_stream_on_device(device, stream);
+          if (cucascade::io::detail::fatal_io_status(drained)) {
+            settle_slot_error(slot, drained);
+            return;
+          }
+        }
+        settle_slot_error(slot, err);
       }
     };
 
@@ -1664,10 +1765,9 @@ void uring_reactor::worker_loop(std::stop_token const& stop_token, std::promise<
     // or null when that work has finished.  The legacy default stream orders
     // after every blocking stream, which a query of it does not report, so it is
     // checked through the event.
-    auto write_gate =
-      [&](prepared_io_slice const& slice) -> std::shared_ptr<cucascade::cuda::cuda_event> {
+    auto write_gate = [&](prepared_io_slice const& slice) -> std::shared_ptr<io::detail::io_event> {
       int device = slice.d_buffer.device_id;
-      if (device < 0) { CUCASCADE_CUDA_TRY(cudaGetDevice(&device)); }
+      if (device < 0) { io::detail::check_cuda_status(cudaGetDevice(&device)); }
       rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{device}};
       auto const stream = slice.d_buffer.stream;
       bool const legacy = stream.get() == nullptr || stream.get() == cudaStreamLegacy;
@@ -1675,21 +1775,25 @@ void uring_reactor::worker_loop(std::stop_token const& stop_token, std::promise<
 
       auto& idle = idle_gates[device];
       if (idle.empty()) {
-        idle.push_back(std::make_unique<cucascade::cuda::cuda_event>(cudaEventDisableTiming));
+        idle.push_back(std::make_unique<io::detail::io_event>(cudaEventDisableTiming));
       }
       auto* const taken = idle.back().release();
       idle.pop_back();
-      std::shared_ptr<cucascade::cuda::cuda_event> const event{
-        taken, [&idle](cucascade::cuda::cuda_event* returned) { idle.emplace_back(returned); }};
-      event->record(legacy ? ::cuda::stream_ref{cudaStreamLegacy} : stream);
+      std::shared_ptr<io::detail::io_event> const event{
+        taken, [&idle](io::detail::io_event* returned) noexcept {
+          try {
+            idle.emplace_back(returned);
+          } catch (...) {
+            delete returned;
+          }
+        }};
+      io::detail::check_cuda_status(
+        cudaEventRecord(event->get(), legacy ? cudaStreamLegacy : stream.get()));
       if (legacy) {
         auto const state = event->query_raw_status();
         if (state == cudaSuccess) return nullptr;
+        if (state != cudaErrorNotReady) { io::detail::check_cuda_status(state); }
         std::ignore = cudaGetLastError();
-        if (state != cudaErrorNotReady) {
-          throw cucascade::cuda_error(std::string{"uring_reactor: cudaEventQuery failed: "} +
-                                      cudaGetErrorString(state));
-        }
       }
       return event;
     };
@@ -1720,7 +1824,10 @@ void uring_reactor::worker_loop(std::stop_token const& stop_token, std::promise<
     auto settle_unplanned = [](prepared_io_slice const& slice,
                                grouped_coordinator& coordinator,
                                grouped_coordinator::error_type error) noexcept {
-      if (slice.on_complete != nullptr) { (*slice.on_complete)(slice.h_buffer.fragments(), false); }
+      if (slice.on_complete != nullptr) {
+        io::detail::completion_callback_scope const cb_guard;
+        (*slice.on_complete)(slice.h_buffer.fragments(), false);
+      }
       coordinator.report_error(std::move(error));
     };
 
@@ -1740,13 +1847,13 @@ void uring_reactor::worker_loop(std::stop_token const& stop_token, std::promise<
         auto released = std::move(entry);
         gated.erase(gated.begin() + static_cast<std::ptrdiff_t>(i));
         _queued_bytes.fetch_sub(released.slice.size(), std::memory_order_relaxed);
-        if (!released.coordinator->should_continue()) {
-          settle_unplanned(released.slice, *released.coordinator, canceled_error());
-          continue;
-        }
         if (status != cudaSuccess) {
           std::ignore = cudaGetLastError();
           settle_unplanned(released.slice, *released.coordinator, status);
+          continue;
+        }
+        if (!released.coordinator->should_continue()) {
+          settle_unplanned(released.slice, *released.coordinator, canceled_error());
           continue;
         }
         try {
@@ -1926,7 +2033,7 @@ void uring_reactor::worker_loop(std::stop_token const& stop_token, std::promise<
                   std::make_error_code(std::errc::operation_not_supported),
                   "uring_reactor: a host-only reactor cannot serve device requests");
               }
-              std::shared_ptr<cucascade::cuda::cuda_event> gate;
+              std::shared_ptr<io::detail::io_event> gate;
               if (slice.is_write() && slice.has_device_request()) gate = write_gate(slice);
               if (gate != nullptr) {
                 gated.reserve(gated.size() + 1);  // the push below then cannot throw
@@ -1938,6 +2045,7 @@ void uring_reactor::worker_loop(std::stop_token const& stop_token, std::promise<
               }
             } catch (...) {
               if (slice.on_complete != nullptr) {
+                io::detail::completion_callback_scope const cb_guard;
                 (*slice.on_complete)(slice.h_buffer.fragments(), false);
               }
               active->coordinator->report_error(std::current_exception());
@@ -2087,10 +2195,15 @@ void uring_reactor::worker_loop(std::stop_token const& stop_token, std::promise<
     // Staged writes whose D2H copy never reached the kernel: let the copy land
     // before the blocks are released, then fail them.
     for (auto const index : staging) {
-      auto& slot  = slots[static_cast<std::size_t>(index)];
-      std::ignore = wait_copy(slot);
+      auto& slot        = slots[static_cast<std::size_t>(index)];
+      auto const status = wait_copy(slot);
       leave_staging(slot);
-      settle_slot_error(slot, terminal_error);
+      if (cucascade::io::detail::fatal_io_status(status) ||
+          (status != cudaSuccess && !fatal_error)) {
+        settle_slot_error(slot, status);
+      } else {
+        settle_slot_error(slot, terminal_error);
+      }
     }
     staging.clear();
 
@@ -2132,8 +2245,14 @@ void set_copy_event_record_failure_for_testing(bool enabled) noexcept
   fail_copy_event_record.store(enabled, std::memory_order_relaxed);
 }
 
+bool stream_fault_observed_for_testing() noexcept
+{
+  return stream_fault_observed.load(std::memory_order_acquire);
+}
+
 void fail_copy_queries_for_testing(int event_error, int stream_error) noexcept
 {
+  stream_fault_observed.store(false, std::memory_order_relaxed);
   copy_event_query_failure.store(event_error, std::memory_order_relaxed);
   copy_stream_query_failure.store(stream_error, std::memory_order_relaxed);
 }

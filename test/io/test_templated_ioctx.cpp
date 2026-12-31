@@ -15,13 +15,16 @@
  * limitations under the License.
  */
 
-#include <cucascade/exec/semi_future.hpp>
+#include "utils/allocation_counter.hpp"
+#include "utils/sender_test_helpers.hpp"
+
 #include <cucascade/io/cache/types.hpp>
 #include <cucascade/io/templated_ioctx.hpp>
 
 #include <cuda_runtime_api.h>
 
 #include <catch2/catch_all.hpp>
+#include <stdexec/execution.hpp>
 
 #include <algorithm>
 #include <array>
@@ -31,11 +34,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <future>
 #include <initializer_list>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <set>
 #include <span>
@@ -49,6 +54,8 @@
 #include <vector>
 
 namespace {
+
+using namespace std::chrono_literals;
 
 struct fake_config {
   [[nodiscard]] std::size_t min_alignment_requirement() const noexcept { return 1; }
@@ -157,7 +164,7 @@ TEST_CASE("mixed dispatch selects two least-busy reactors and shares one coordin
   slices.emplace_back(cucascade::io::range{100, 40}, cucascade::io::host_buffer{&byte});
   slices.emplace_back(cucascade::io::range{200, 20}, cucascade::io::host_buffer{&byte});
 
-  auto future = context.mixed_readv_async_io(*object, std::move(slices));
+  auto op = cucascade::test::start_sender(context.mixed_readv_async_io(*object, std::move(slices)));
 
   CHECK(raw[0]->requests.empty());
   REQUIRE(raw[1]->requests.size() == 1);
@@ -169,14 +176,14 @@ TEST_CASE("mixed dispatch selects two least-busy reactors and shares one coordin
   CHECK(first.coordinator == second.coordinator);
   CHECK(first.remaining_bytes() == 60);
   CHECK(second.remaining_bytes() == 60);
-  CHECK_FALSE(future.is_ready());
+  CHECK_FALSE(op.is_done());
 
   complete_request(first);
-  CHECK_FALSE(future.is_ready());
+  CHECK_FALSE(op.is_done());
   complete_request(second);
 
-  CHECK(future.is_ready());
-  CHECK(std::move(future).get() == 120);
+  CHECK(op.is_done());
+  CHECK(op.wait_get(5s) == 120);
 }
 
 TEST_CASE("mixed dispatch with no reactors fails and releases prepared cache slices",
@@ -199,11 +206,11 @@ TEST_CASE("mixed dispatch with no reactors fails and releases prepared cache sli
   std::vector<cucascade::io::prepared_io_slice> slices;
   slices.push_back(std::move(slice));
 
-  auto future = context.mixed_readv_async_io(*object, std::move(slices));
+  auto op = cucascade::test::start_sender(context.mixed_readv_async_io(*object, std::move(slices)));
 
   CHECK_FALSE(callback_success.load(std::memory_order_acquire));
-  CHECK(future.is_ready());
-  CHECK_THROWS_WITH(std::move(future).get(), "mixed_readv_async_io: no available reactors");
+  CHECK(op.is_done());
+  CHECK_THROWS_WITH(op.wait_get(5s), "mixed_readv_async_io: no available reactors");
 }
 
 TEST_CASE("mixed dispatch reports failure for a dropped fragmented slice past EOF",
@@ -230,12 +237,12 @@ TEST_CASE("mixed dispatch reports failure for a dropped fragmented slice past EO
   std::vector<cucascade::io::prepared_io_slice> slices;
   slices.push_back(std::move(slice));
 
-  auto future = context.mixed_readv_async_io(*object, std::move(slices));
+  auto op = cucascade::test::start_sender(context.mixed_readv_async_io(*object, std::move(slices)));
 
   CHECK_FALSE(callback_success.load(std::memory_order_acquire));
   CHECK(callback_count.load(std::memory_order_acquire) == 1);
-  REQUIRE(future.is_ready());
-  CHECK(std::move(future).get() == 0);
+  REQUIRE(op.is_done());
+  CHECK(op.wait_get(5s) == 0);
 }
 
 namespace {
@@ -256,9 +263,9 @@ struct reactor_pool {
   }
 
   /// Submit one read of @p n_slices host slices stamped @p priority, plus one
-  /// device slice after them when @p device_slice is set; return its future.
+  /// device slice after them when @p device_slice is set; return its started sender.
   /// The fake reactors never touch the buffers, so no GPU is needed.
-  [[nodiscard]] cucascade::exec::semi_future<std::size_t> submit(
+  [[nodiscard]] cucascade::test::started_sender<std::size_t> submit(
     std::size_t n_slices,
     cucascade::io::io_priority priority = cucascade::io::io_priority::automatic,
     bool device_slice                   = false)
@@ -275,7 +282,12 @@ struct reactor_pool {
         cucascade::io::device_buffer{&byte, ::cuda::stream_ref{cudaStream_t{nullptr}}, 0});
       slices.back().priority = priority;
     }
-    return context->mixed_readv_async_io(*object, std::move(slices));
+    return cucascade::test::start_sender(context->mixed_readv_async_io(*object, std::move(slices)));
+  }
+
+  void start_uncompleted(cucascade::io::bytes_sender sender)
+  {
+    pending_ops.push_back(cucascade::test::start_sender(std::move(sender)));
   }
 
   /// Dispatch one request of @p n_slices slices stamped @p priority (plus one
@@ -290,7 +302,7 @@ struct reactor_pool {
     for (auto* reactor : raw) {
       before.push_back(reactor->requests.size());
     }
-    static_cast<void>(submit(n_slices, priority, device_slice));
+    pending_ops.push_back(submit(n_slices, priority, device_slice));
     std::vector<std::size_t> received;
     for (std::size_t i = 0; i < raw.size(); ++i) {
       received.push_back(raw[i]->requests.size() - before[i]);
@@ -298,13 +310,111 @@ struct reactor_pool {
     return received;
   }
 
+  // Declared before `context` so `~fake_context()` destroys fake_reactor's uncompleted
+  // grouped_io_requests first (delivering broken_promise to every pending_op before ~pending_ops).
+  std::vector<cucascade::test::started_sender<std::size_t>> pending_ops;
   std::vector<fake_reactor*> raw;
   std::unique_ptr<fake_context> context;
   std::shared_ptr<fake_object> object = std::make_shared<fake_object>("fake", 4096);
   std::uint8_t byte{};
 };
 
+// Fake reactors are driven by the test thread. Capture the native classification separately
+// from the diagnostic exception, just as a cache receiver does.
+struct native_result {
+  int terminals{};
+  std::size_t bytes{};
+  std::exception_ptr error;
+  bool canceled{};
+  bool stopped{};
+};
+
+struct native_receiver {
+  using receiver_concept = stdexec::receiver_t;
+  native_result& result;
+
+  void set_value(std::size_t bytes = 0) && noexcept
+  {
+    ++result.terminals;
+    result.bytes = bytes;
+  }
+
+  void set_error(std::exception_ptr error) && noexcept
+  {
+    std::move(*this).set_error_classified(std::move(error), false);
+  }
+
+  void set_error_classified(std::exception_ptr error, bool canceled) && noexcept
+  {
+    ++result.terminals;
+    result.error    = std::move(error);
+    result.canceled = canceled;
+  }
+
+  void set_stopped() && noexcept
+  {
+    ++result.terminals;
+    result.stopped = true;
+  }
+};
+
 }  // namespace
+
+TEST_CASE("native stop before the final successful credit waits for drain (CE-3)",
+          "[io][templated_ioctx][io_sender]")
+{
+  reactor_pool pool{0};
+  auto op = pool.submit(2);
+  REQUIRE(pool.raw.front()->requests.size() == 1);
+  auto& request = *pool.raw.front()->requests.front();
+  std::ignore   = request.take_front();
+  request.coordinator->on_complete();
+  op.request_stop();
+  CHECK_FALSE(request.coordinator->should_continue());
+  CHECK_FALSE(op.is_done());
+  complete_request(request);
+  CHECK(op.outcome_for(2s).is_stopped());
+  auto const snapshot = pool.context->attribution_snapshot();
+  CHECK(snapshot.demand_host_bytes == 0);
+  CHECK(snapshot.canceled_count == 0);
+  CHECK(snapshot.error_count == 0);
+}
+
+TEST_CASE("native backend cancellation keeps its classification under OOM (CE-1)",
+          "[io][templated_ioctx][io_sender]")
+{
+  using namespace cucascade::io;
+  reactor_pool pool{0};
+  auto const role = io_attribution_role::scan_native;
+  pool.context->set_attribution_role(role);
+  auto const before = global_attribution_snapshot(role);
+  std::vector<prepared_io_slice> slices;
+  slices.emplace_back(range{0, 1}, host_buffer{&pool.byte});
+  native_result result;
+  auto op = stdexec::connect(pool.context->mixed_readv_async_io(*pool.object, std::move(slices)),
+                             native_receiver{result});
+  stdexec::start(op);
+  auto& requests = pool.raw.front()->requests;
+  REQUIRE(requests.size() == 1);
+  auto const canceled = std::make_error_code(std::errc::operation_canceled);
+  std::size_t failures{};
+  {
+    cucascade::test::scoped_allocation_counter alloc;
+    alloc.fail_from(1);
+    requests.front()->cancel_remaining(canceled);
+    failures = alloc.failed();
+  }
+  REQUIRE(failures != 0);
+  CHECK(result.terminals == 1);
+  CHECK(result.canceled);
+  REQUIRE(result.error);
+  CHECK_THROWS_AS(std::rethrow_exception(result.error), std::bad_alloc);
+  for (auto const& snap :
+       {pool.context->attribution_snapshot(), global_attribution_snapshot(role) - before}) {
+    CHECK(snap.canceled_count == 1);
+    CHECK(snap.error_count == 0);
+  }
+}
 
 TEST_CASE("per-thread default streams resolve to recycled stand-in streams",
           "[io][templated_ioctx][gpu]")
@@ -342,6 +452,48 @@ TEST_CASE("per-thread default streams resolve to recycled stand-in streams",
     seen.insert(resolve(1)[0].d_buffer.stream.get());
   }
   CHECK(seen.size() <= 16);
+
+  // CE-1 (D4-B-09): PTDS stand-in borrow/return under OOM must never abort,
+  // must preserve stream usability, and subsequent borrows still succeed.
+  {
+    // Prebuild the descriptor so the injected failures reach the shared lease and then
+    // the per-call vector insertion after borrowing a stream.
+    for (std::size_t n : {1U, 2U}) {
+      std::vector<cucascade::io::prepared_io_slice> slices;
+      slices.emplace_back(
+        cucascade::io::range{0, 1},
+        cucascade::io::device_buffer{&byte, ::cuda::stream_ref{cudaStreamPerThread}, 0});
+      bool threw = false;
+      std::size_t failures{};
+      {
+        cucascade::test::scoped_allocation_counter alloc;
+        alloc.fail_from(n);
+        try {
+          cucascade::io::detail::resolve_default_streams(slices);
+        } catch (std::bad_alloc const&) {
+          threw = true;
+        }
+        failures = alloc.failed();
+      }
+      CHECK(threw);
+      CHECK(failures >= 1);
+      CHECK_FALSE(slices.front().d_buffer.stream_owner);
+    }
+
+    // Rotate the FIFO through a deque block boundary. Only the return runs under OOM.
+    std::size_t failures{};
+    for (int i = 0; i < 128 && failures == 0; ++i) {
+      auto held = resolve(1);
+      cucascade::test::scoped_allocation_counter alloc;
+      alloc.fail_from(1);
+      held.clear();
+      failures = alloc.failed();
+    }
+    CHECK(failures >= 1);
+    auto after = resolve(1);
+    CHECK(after[0].d_buffer.stream.get() != cudaStreamPerThread);
+    CHECK(after[0].d_buffer.stream_owner != nullptr);
+  }
 }
 
 TEST_CASE("next_reactor sends a read to the two least-backlogged reactors",
@@ -365,20 +517,21 @@ TEST_CASE("automatic priority always resolves high; only an explicit low is low"
   std::array<cucascade::io::slice, 2> const ranges{cucascade::io::slice{0, 16, buffer},
                                                    cucascade::io::slice{100, 16, buffer + 16}};
 
-  static_cast<void>(pool.context->host_read_async_io(*pool.object, 0, 16, buffer));
+  pool.start_uncompleted(pool.context->host_read_async_io(*pool.object, 0, 16, buffer));
   CHECK(requests.back()->priority == io_priority::high);
 
   // A multi-range host read is demand work too (a native decoder blocks on it).
-  static_cast<void>(pool.context->host_readv_async_io(*pool.object, ranges));
+  pool.start_uncompleted(pool.context->host_readv_async_io(*pool.object, ranges));
   CHECK(requests.back()->priority == io_priority::high);
 
-  static_cast<void>(pool.context->host_readv_async_io(*pool.object, ranges, io_priority::low));
+  pool.start_uncompleted(pool.context->host_readv_async_io(*pool.object, ranges, io_priority::low));
   CHECK(requests.back()->priority == io_priority::low);
 
-  static_cast<void>(pool.context->host_readv_async_io(*pool.object, ranges, io_priority::high));
+  pool.start_uncompleted(
+    pool.context->host_readv_async_io(*pool.object, ranges, io_priority::high));
   CHECK(requests.back()->priority == io_priority::high);
 
-  static_cast<void>(
+  pool.start_uncompleted(
     pool.context->host_read_async_io(*pool.object, 0, 16, buffer, io_priority::low));
   CHECK(requests.back()->priority == io_priority::low);
 
@@ -418,7 +571,7 @@ TEST_CASE("a host-only range read is split into range_batch_slices-sized request
   SECTION("batch 3: a split read still settles as one future with the full byte count")
   {
     reactor_pool pool{{0, 0}, 3};
-    auto future = pool.submit(10);
+    auto op = pool.submit(10);
     std::vector<cucascade::io::grouped_io_request*> requests;
     for (auto* reactor : pool.raw) {
       for (auto& request : reactor->requests) {
@@ -431,11 +584,11 @@ TEST_CASE("a host-only range read is split into range_batch_slices-sized request
     }
     for (std::size_t i = 0; i < requests.size(); ++i) {
       CAPTURE(i);
-      CHECK_FALSE(future.is_ready());
+      CHECK_FALSE(op.is_done());
       complete_request(*requests[i]);
     }
-    REQUIRE(future.is_ready());
-    CHECK(std::move(future).get() == 10 * 40);
+    REQUIRE(op.is_done());
+    CHECK(op.wait_get(5s) == 10 * 40);
   }
 
   SECTION("batch 3: a read carrying a device slice is never split")
@@ -591,11 +744,16 @@ class fake_write_context final : public cucascade::io::templated_ioctx<fake_writ
   return std::make_unique<fake_write_context>(std::move(reactors));
 }
 
-template <class Future>
-[[nodiscard]] std::errc error_code_of(Future&& future)
+template <class Sender>
+[[nodiscard]] std::errc error_code_of(Sender&& sender)
 {
   try {
-    std::forward<Future>(future).get();
+    if constexpr (std::is_void_v<decltype(cucascade::io::sync_wait(
+                    std::forward<Sender>(sender)))>) {
+      cucascade::io::sync_wait(std::forward<Sender>(sender));
+    } else {
+      std::ignore = cucascade::io::sync_wait(std::forward<Sender>(sender));
+    }
   } catch (std::system_error const& error) {
     return static_cast<std::errc>(error.code().value());
   } catch (...) {
@@ -632,6 +790,206 @@ TEST_CASE("a reactor without writes reports not_supported for every write API",
         std::errc::not_supported);
 }
 
+TEST_CASE("native admission rejects foreign reads and releases zero and overlapping writes",
+          "[io][templated_ioctx][io_sender][write]")
+{
+  using namespace cucascade::io;
+  auto context = make_write_context({0});
+  std::uint8_t byte{};
+  int rejected = 0;
+  auto cb      = std::make_shared<prepared_io_completion>([&](auto, bool ok) noexcept {
+    if (!ok) ++rejected;
+  });
+  std::vector<prepared_io_slice> slices;
+  SECTION("foreign read")
+  {
+    auto object = std::make_shared<fake_object>("other", 1);
+    slices.emplace_back(range{0, 1}, host_buffer{&byte}).on_complete = cb;
+    auto sender = context->mixed_readv_async_io(*object, std::move(slices));
+    CHECK(rejected == 1);
+    CHECK_THROWS_AS(cucascade::test::sync_wait_for(std::move(sender), 2s), std::invalid_argument);
+    CHECK(context->attribution_snapshot().error_count == 1);
+  }
+  SECTION("empty write")
+  {
+    auto object = context->open_io_object_for_write("fake");
+    slices.push_back(make_host_write_slice(range{0, 0}, &byte));
+    slices.back().on_complete = cb;
+    auto sender               = context->mixed_writev_async_io(*object, std::move(slices));
+    CHECK(rejected == 1);
+    CHECK(cucascade::test::sync_wait_for(std::move(sender), 2s) == 0);
+    CHECK(context->attribution_snapshot().error_count == 0);
+  }
+  SECTION("zero slice followed by two overlapping writes")
+  {
+    auto object = context->open_io_object_for_write("fake");
+    for (std::size_t size : {0U, 1U, 1U}) {
+      slices.push_back(make_host_write_slice(range{0, size}, &byte));
+      slices.back().on_complete = cb;
+    }
+    auto sender = context->mixed_writev_async_io(*object, std::move(slices));
+    CHECK(rejected == 3);
+    CHECK_THROWS_AS(cucascade::test::sync_wait_for(std::move(sender), 2s), std::invalid_argument);
+    CHECK(context->attribution_snapshot().error_count == 1);
+  }
+  CHECK(context->_reactors.front()->requests.empty());
+}
+
+TEST_CASE("native public write setup failures are charged exactly once (CE-1)",
+          "[io][templated_ioctx][io_sender]")
+{
+  using namespace cucascade::io;
+  auto context = make_write_context({0});
+  context->set_attribution_role(io_attribution_role::disk_spill);
+  auto& global = global_attribution_ledger(context->attribution_role());
+  auto object  = context->open_io_object_for_write("long-path-for-invalidation-allocation");
+  std::uint8_t byte{};
+  auto write = [&] { return context->host_write_async(*object, 0, 1, &byte); };
+  std::size_t attempts;
+  {
+    cucascade::test::scoped_allocation_counter control;
+    auto unstarted = write();
+    attempts       = control.attempts();
+  }
+  REQUIRE(attempts > 1);
+  for (std::size_t k = 1; k <= attempts; ++k) {
+    CAPTURE(k);
+    auto before        = context->attribution_snapshot();
+    auto global_before = global.snapshot();
+    native_result result;
+    std::size_t failed;
+    {
+      cucascade::test::scoped_allocation_counter alloc;
+      alloc.fail_from(k);
+      auto sender = write();
+      failed      = alloc.failed();
+      alloc.fail_from(0);
+      if (detail::is_inline_error(sender)) {
+        auto op = stdexec::connect(std::move(sender), native_receiver{result});
+        stdexec::start(op);
+      }
+    }
+    REQUIRE(failed > 0);
+    CHECK(context->_reactors.front()->requests.empty());
+    CHECK(result.terminals == 1);
+    CHECK(result.error);
+    for (auto delta :
+         {context->attribution_snapshot() - before, global.snapshot() - global_before}) {
+      CHECK(delta.error_count == 1);
+      CHECK(delta.canceled_count == 0);
+    }
+  }
+}
+
+TEST_CASE("native request admission and start settle once at each allocation failure (CE-1)",
+          "[io][templated_ioctx][io_sender]")
+{
+  using namespace cucascade::io;
+  auto const kind = GENERATE(io_op_kind::read, io_op_kind::write, io_op_kind::flush);
+  fake_write_config config;
+  config.write_split_bytes = write_granule();
+  auto context             = make_write_context({0}, config);
+  auto object              = std::make_shared<fake_writable_object>("fake", 1, true);
+  auto& requests           = context->_reactors.front()->requests;
+  requests.reserve(1);  // no test allocations in noexcept enqueue
+  std::uint8_t byte{};
+  std::vector<std::uint8_t> bulk(write_granule() + 1);
+
+  auto run = [&](std::size_t n, bool sustained) {
+    CAPTURE(static_cast<unsigned>(kind), n, sustained);
+    requests.clear();
+    auto const before = context->attribution_snapshot();
+    std::vector<prepared_io_slice> slices;
+    int callbacks    = 0;
+    bool callback_ok = false;
+    if (kind != io_op_kind::flush) {
+      slices.push_back(kind == io_op_kind::write
+                         ? make_host_write_slice(range{0, 1}, &byte)
+                         : prepared_io_slice{range{0, 1}, host_buffer{&byte}});
+      slices.back().on_complete =
+        std::make_shared<prepared_io_completion>([&](auto, bool ok) noexcept {
+          ++callbacks;
+          callback_ok = ok;
+        });
+      if (kind == io_op_kind::write) {
+        auto cb = slices.front().on_complete;
+        slices.push_back(make_host_write_slice(range{write_granule(), bulk.size()}, bulk.data()));
+        slices.back().on_complete = std::move(cb);
+      }
+    }
+
+    native_result result;
+    std::size_t attempts{};
+    std::size_t failures{};
+    bool accounting_ok{};
+    {
+      cucascade::test::scoped_allocation_counter alloc;
+      if (sustained) {
+        alloc.fail_from(n);
+      } else {
+        alloc.fail_at(n);
+      }
+      auto start = [&](auto sender) {
+        auto op = stdexec::connect(std::move(sender), native_receiver{result});
+        stdexec::start(op);
+        if (!requests.empty()) {
+          auto& request = *requests.front();
+          auto parts    = request.slices.size();
+          while (parts-- != 0) {
+            auto slice = request.take_front();
+            if (slice.on_complete) { (*slice.on_complete)({}, true); }
+            request.coordinator->on_complete();
+          }
+        }
+      };
+      if (kind == io_op_kind::read) {
+        start(context->mixed_readv_async_io(*object, std::move(slices)));
+      } else if (kind == io_op_kind::write) {
+        start(context->mixed_writev_async_io(*object, std::move(slices)));
+      } else {
+        start(context->flush_async_io(*object, io_priority::high));
+      }
+      attempts      = alloc.attempts();
+      failures      = alloc.failed();
+      accounting_ok = alloc.accounting_ok();
+    }
+    CHECK(accounting_ok);
+    CHECK(result.terminals == 1);
+    CHECK_FALSE(result.stopped);
+    CHECK_FALSE(result.canceled);
+    CHECK(callbacks == (kind == io_op_kind::flush   ? 0
+                        : kind == io_op_kind::write ? (n == 0 ? 3 : 2)
+                                                    : 1));
+    auto const delta = context->attribution_snapshot() - before;
+    CHECK(delta.canceled_count == 0);
+    if (n != 0) {
+      CHECK(failures >= 1);
+      REQUIRE(result.error);
+      CHECK_THROWS_AS(std::rethrow_exception(result.error), std::bad_alloc);
+      CHECK(requests.empty());
+      CHECK_FALSE(callback_ok);
+      CHECK(delta.error_count == 1);
+    } else {
+      CHECK(failures == 0);
+      CHECK_FALSE(result.error);
+      CHECK(result.bytes == (kind == io_op_kind::flush   ? 0U
+                             : kind == io_op_kind::write ? 1 + bulk.size()
+                                                         : 1U));
+      CHECK(requests.size() == 1);
+      CHECK(callback_ok == (kind != io_op_kind::flush));
+      CHECK(delta.error_count == 0);
+    }
+    return attempts;
+  };
+
+  auto const attempts = run(0, false);
+  REQUIRE(attempts > 0);
+  for (std::size_t n = 1; n <= attempts; ++n) {
+    run(n, true);
+    run(n, false);
+  }
+}
+
 TEST_CASE("write dispatch spreads unclamped write slices over two reactors",
           "[io][templated_ioctx][write]")
 {
@@ -646,8 +1004,8 @@ TEST_CASE("write dispatch spreads unclamped write slices over two reactors",
   auto* device = reinterpret_cast<std::uint8_t const*>(std::uintptr_t{0x10000});
   std::vector<cucascade::io::write_slice> host_slices{{10000, 64, host.data()}};
   std::vector<cucascade::io::write_slice> device_slices{{20000, 300, device}, {50, 0, nullptr}};
-  auto future = context->mixed_writev_async(
-    *object, host_slices, device_slices, ::cuda::stream_ref{cudaStream_t{nullptr}});
+  auto op = cucascade::test::start_sender(context->mixed_writev_async(
+    *object, host_slices, device_slices, ::cuda::stream_ref{cudaStream_t{nullptr}}));
 
   auto& raw = context->_reactors;
   CHECK(raw[0]->requests.empty());
@@ -672,10 +1030,10 @@ TEST_CASE("write dispatch spreads unclamped write slices over two reactors",
       }
     }
   }
-  CHECK_FALSE(future.is_ready());
+  CHECK_FALSE(op.is_done());
   complete_request(*raw[1]->requests.front());
   complete_request(*raw[2]->requests.front());
-  CHECK(std::move(future).get() == 364);
+  CHECK(op.wait_get(5s) == 364);
 }
 
 TEST_CASE("write_split_bytes cuts large write slices at aligned boundaries",
@@ -689,7 +1047,8 @@ TEST_CASE("write_split_bytes cuts large write slices at aligned boundaries",
   auto object = context->open_io_object_for_write("fake");
 
   std::vector<std::uint8_t> source(5 * granule);
-  auto future = context->host_write_async(*object, 100, 5 * granule, source.data());
+  auto op = cucascade::test::start_sender(
+    context->host_write_async(*object, 100, 5 * granule, source.data()));
 
   std::vector<cucascade::io::prepared_io_slice> pieces;
   for (auto& reactor : context->_reactors) {
@@ -718,14 +1077,15 @@ TEST_CASE("write_split_bytes cuts large write slices at aligned boundaries",
       complete_request(*request);
     }
   }
-  CHECK(std::move(future).get() == 5 * granule);
+  CHECK(op.wait_get(5s) == 5 * granule);
 }
 
 TEST_CASE("flush_async queues one flush slice on one reactor", "[io][templated_ioctx][write]")
 {
   auto context = make_write_context({50, 5, 7});
   auto object  = context->open_io_object_for_write("fake");
-  auto future  = context->flush_async(*object, cucascade::io::io_priority::low);
+  auto op =
+    cucascade::test::start_sender(context->flush_async(*object, cucascade::io::io_priority::low));
 
   std::size_t requests = 0;
   for (auto& reactor : context->_reactors) {
@@ -740,7 +1100,7 @@ TEST_CASE("flush_async queues one flush slice on one reactor", "[io][templated_i
     }
   }
   CHECK(requests == 1);
-  CHECK_NOTHROW(std::move(future).get());
+  CHECK_NOTHROW(op.wait_get(5s));
 
   auto const before = fake_write_reactor::flushes.load();
   context->flush(*object);
@@ -979,15 +1339,15 @@ TEST_CASE("an ioctx dropped by a continuation on its own worker hands its reacto
 
   // The continuation holds the only reference and drops it on the worker that settles the read.
   std::thread::id settled_on;
-  auto done = std::move(read)
-                .via(cucascade::exec::inline_executor::instance())
-                .then_value([context = std::move(context), &settled_on](std::size_t bytes) mutable {
-                  settled_on = std::this_thread::get_id();
-                  context.reset();
-                  return bytes;
-                });
+  auto done = cucascade::test::start_sender(
+    std::move(read) |
+    stdexec::then([context = std::move(context), &settled_on](std::size_t bytes) mutable {
+      settled_on = std::this_thread::get_id();
+      context.reset();
+      return bytes;
+    }));
   record->open.set_value();
-  REQUIRE(std::move(done).semi().get(10s) == 64);
+  REQUIRE(done.wait_get(10s) == 64);
   CHECK(settled_on != std::this_thread::get_id());
 
   // The reactors are destroyed elsewhere, once their workers (the settling one included, which

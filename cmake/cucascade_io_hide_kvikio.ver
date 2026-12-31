@@ -1,0 +1,8 @@
+{
+  global:
+    *;
+  local:
+    *16cucascade_kvikio*;
+    *N6kvikio*;
+    *I6kvikio*;
+};

@@ -56,8 +56,9 @@ namespace detail {
   cudaError_t err = cudaGetDevice(&id);
   if (err != cudaSuccess) {
     cudaGetLastError();
-    throw std::runtime_error(std::string("templated_ioctx: cudaGetDevice failed: ") +
-                             cudaGetErrorString(err));
+    std::rethrow_exception(make_cuda_status_error_ptr(err, [err] {
+      return std::string("templated_ioctx: cudaGetDevice failed: ") + cudaGetErrorString(err);
+    }));
   }
   return id;
 }
@@ -433,85 +434,42 @@ class templated_ioctx : public ioctx {
     return reactors.front()->host_read(typed, offset, size, destination);
   }
 
-  exec::semi_future<std::size_t> mixed_readv_async_io(
+  [[nodiscard]] bytes_sender mixed_readv_async_io(
     io_object const& object, std::vector<prepared_io_slice>&& input_slices) noexcept override
   {
-    if (input_slices.empty()) return exec::make_semi_future<std::size_t>(0);
+    if (input_slices.empty()) return detail::make_value_sender<std::size_t>(0);
 
-    std::vector<prepared_io_slice> slices;
     bool has_device_slice = false;
     try {
-      auto const& typed = as_typed(object);
-      auto owner        = object.shared_from_this();
-
-      slices.reserve(input_slices.size());
-      std::size_t total_bytes = 0;
-      int device_id           = -1;
-      int current_device      = -1;
-
-      for (auto& slice : input_slices) {
-        // A dropped slice reads nothing, so its completion always reports failure: reporting
-        // success would publish never-filled cache chunks as `cached`.
-        if (slice.rng.size == 0 || slice.rng.offset >= typed.size()) {
-          if (slice.is_fragmented()) {
-            CUCASCADE_LOG_WARN(
-              "templated_ioctx: dropping fragmented slice [{}, +{}) outside object '{}' of {} "
-              "bytes; caller must clamp to EOF",
-              slice.rng.offset,
-              slice.rng.size,
-              typed.object_path(),
-              typed.size());
-          }
-          if (slice.on_complete != nullptr) {
-            (*slice.on_complete)(slice.h_buffer.fragments(), false);
-            slice.on_complete.reset();
-          }
-          continue;
-        }
-
-        slice.rng.size = std::min(slice.rng.size, typed.size() - slice.rng.offset);
-        if (slice.rng.size > std::numeric_limits<std::size_t>::max() - total_bytes) {
-          throw std::overflow_error("mixed read byte count overflow");
-        }
-        total_bytes += slice.rng.size;
-
+      static_cast<void>(as_typed(object));
+      auto owner = object.shared_from_this();
+      for (auto const& slice : input_slices) {
         if (slice.has_device_request()) {
           has_device_slice = true;
-          // A slice whose GPU the backend already resolved (from the destination)
-          // keeps it; others take the calling thread's device.  The request is
-          // routed by its first device slice's GPU, not by the caller's device.
-          if (slice.d_buffer.device_id < 0) {
-            if (current_device < 0) current_device = detail::current_cuda_device();
-            slice.d_buffer.device_id = current_device;
-          }
-          if (device_id < 0) device_id = slice.d_buffer.device_id;
+          break;
         }
-        slices.push_back(std::move(slice));
       }
+      auto ctx_shared        = weak_from_this().lock();
+      bool const ctx_managed = (ctx_shared != nullptr);
+      std::weak_ptr<ioctx> ctx_weak;
+      if (ctx_managed) { ctx_weak = ctx_shared; }
 
-      if (slices.empty()) return exec::make_semi_future<std::size_t>(0);
-
-      return dispatch_slices(typed,
-                             owner,
-                             slices,
-                             total_bytes,
-                             has_device_slice,
-                             device_id,
-                             io_op_type::host_vector_async);
+      detail::source_ref<std::size_t> src(
+        new lazy_native_source<std::size_t>(this,
+                                            ctx_managed,
+                                            std::move(ctx_weak),
+                                            std::move(owner),
+                                            std::move(input_slices),
+                                            io_op_type::host_vector_async,
+                                            io_priority::high),
+        detail::adopt_ref);
+      return detail::make_source_sender<std::size_t>(std::move(src));
     } catch (...) {
       auto const error = std::current_exception();
       if (has_device_slice) on_device_dispatch_failure();
-      auto fail_unsubmitted = [](auto& pending) noexcept {
-        for (auto& slice : pending) {
-          if (slice.on_complete != nullptr) {
-            (*slice.on_complete)(slice.h_buffer.fragments(), false);
-            slice.on_complete.reset();
-          }
-        }
-      };
-      fail_unsubmitted(slices);
-      fail_unsubmitted(input_slices);
-      return exec::make_semi_future<std::size_t>(error);
+      io_attribution_commit{attribution_ledger(), attribution_role()}.commit_failure(error);
+      fail_unsubmitted_slices(input_slices);
+      return detail::make_error_sender<std::size_t>(error);
     }
   }
 
@@ -557,17 +515,7 @@ class templated_ioctx : public ioctx {
     }
   }
 
-  /**
-   * @brief Dispatch write slices to the reactors.
-   *
-   * Empty slices are dropped and the rest validated (@c validate_write_slices);
-   * nothing is clamped to EOF.  Device slices get their device id resolved.  A
-   * slice larger than @ref write_split_bytes is cut into sub-slices at
-   * multiples of that size (rounded down to the write granule), each with its
-   * own coordinator credit, before the slices are spread over the selected
-   * reactors exactly like a read.
-   */
-  exec::semi_future<std::size_t> mixed_writev_async_io(
+  [[nodiscard]] bytes_sender mixed_writev_async_io(
     io_object const& object, std::vector<prepared_io_slice>&& input_slices) noexcept override
   {
     if constexpr (!reactor_write_traits_t::supports_write) {
@@ -575,43 +523,47 @@ class templated_ioctx : public ioctx {
     } else {
       bool has_device_slice = false;
       try {
-        auto const& typed = as_writable(object);
-        auto owner        = object.shared_from_this();
+        static_cast<void>(as_writable(object));
+        auto owner = object.shared_from_this();
 
         std::erase_if(input_slices, [](prepared_io_slice const& slice) {
-          return slice.is_write() && slice.rng.size == 0;
+          if (!slice.is_write() || slice.size() != 0) return false;
+          if (slice.on_complete) { (*slice.on_complete)(slice.h_buffer.fragments(), false); }
+          return true;
         });
-        if (input_slices.empty()) return exec::make_semi_future<std::size_t>(0);
-        auto const total_bytes = validate_write_slices(input_slices);
+        if (input_slices.empty()) return detail::make_value_sender<std::size_t>(0);
+        static_cast<void>(validate_write_slices(input_slices));
 
-        int device_id      = -1;  // routes the request: GPU of its first device slice
-        int current_device = -1;
-        for (auto& slice : input_slices) {
+        for (auto const& slice : input_slices) {
           if (!slice.has_device_request()) continue;
           if constexpr (!reactor_write_traits_t::supports_device_write) {
             throw std::system_error(std::make_error_code(std::errc::not_supported),
                                     "mixed_writev_async_io: backend cannot write device memory");
           }
           has_device_slice = true;
-          if (slice.d_buffer.device_id < 0) {
-            if (current_device < 0) current_device = detail::current_cuda_device();
-            slice.d_buffer.device_id = current_device;
-          }
-          if (device_id < 0) device_id = slice.d_buffer.device_id;
         }
 
-        auto slices = split_write_slices(std::move(input_slices), write_split_bytes());
-        return dispatch_slices(typed,
-                               owner,
-                               slices,
-                               total_bytes,
-                               has_device_slice,
-                               device_id,
-                               io_op_type::write_vector_async);
+        auto ctx_shared        = weak_from_this().lock();
+        bool const ctx_managed = (ctx_shared != nullptr);
+        std::weak_ptr<ioctx> ctx_weak;
+        if (ctx_managed) { ctx_weak = ctx_shared; }
+
+        detail::source_ref<std::size_t> src(
+          new lazy_native_source<std::size_t>(this,
+                                              ctx_managed,
+                                              std::move(ctx_weak),
+                                              std::move(owner),
+                                              std::move(input_slices),
+                                              io_op_type::write_vector_async,
+                                              io_priority::high),
+          detail::adopt_ref);
+        return detail::make_source_sender<std::size_t>(std::move(src));
       } catch (...) {
         auto const error = std::current_exception();
         if (has_device_slice) on_device_dispatch_failure();
-        return exec::make_semi_future<std::size_t>(error);
+        io_attribution_commit{attribution_ledger(), attribution_role()}.commit_failure(error);
+        fail_unsubmitted_slices(input_slices);
+        return detail::make_error_sender<std::size_t>(error);
       }
     }
   }
@@ -625,237 +577,450 @@ class templated_ioctx : public ioctx {
     }
   }
 
-  /// One flush slice, queued on the least-backlogged reactor.
-  exec::semi_future<void> flush_async_io(io_object const& object,
-                                         io_priority priority) noexcept override
+  /// One flush slice, queued lazily on the least-backlogged reactor.
+  [[nodiscard]] done_sender flush_async_io(io_object const& object,
+                                           io_priority priority) noexcept override
   {
     if constexpr (!reactor_write_traits_t::supports_write) {
       return ioctx::flush_async_io(object, priority);
     } else {
       try {
-        auto const& typed = as_writable(object);
-        auto owner        = object.shared_from_this();
-        std::vector<prepared_io_slice> slices;
-        slices.push_back(make_flush_slice(resolve_priority(priority, io_priority::high)));
-        auto future = dispatch_slices(typed, owner, slices, 0, false, -1, io_op_type::flush_async);
-        return std::move(future).defer_value([](std::size_t) {});
+        static_cast<void>(as_writable(object));
+        auto owner             = object.shared_from_this();
+        auto ctx_shared        = weak_from_this().lock();
+        bool const ctx_managed = (ctx_shared != nullptr);
+        std::weak_ptr<ioctx> ctx_weak;
+        if (ctx_managed) { ctx_weak = ctx_shared; }
+
+        detail::source_ref<void> src(
+          new lazy_native_source<void>(this,
+                                       ctx_managed,
+                                       std::move(ctx_weak),
+                                       std::move(owner),
+                                       {},
+                                       io_op_type::flush_async,
+                                       resolve_priority(priority, io_priority::high)),
+          detail::adopt_ref);
+        return detail::make_source_sender<void>(std::move(src));
       } catch (...) {
-        return exec::make_semi_future<void>(exec::try_t<void>(std::current_exception()));
+        auto const error = std::current_exception();
+        io_attribution_commit{attribution_ledger(), attribution_role()}.commit_failure(error);
+        return detail::make_error_sender<void>(error);
       }
     }
   }
 
  protected:
-  /**
-   * @brief Publish prepared slices to the reactors as grouped requests.
-   *
-   * Shared by reads and writes: stamps one priority on every slice, selects
-   * reactors with @ref next_reactor, creates the request's coordinator (one
-   * credit per slice), spreads the slices over the reactors by bytes, cuts a
-   * host-only request into entries of at most @ref range_batch_slices slices
-   * when the backend does not prefer bulk I/O, and enqueues.  @p slices must be
-   * non-empty.  Throws only before the coordinator exists (the caller then
-   * settles @p slices, which are left intact); after that every failure is
-   * settled through the returned future.
-   */
-  exec::semi_future<std::size_t> dispatch_slices(io_object_type const& typed,
-                                                 std::shared_ptr<io_object const> const& owner,
-                                                 std::vector<prepared_io_slice>& slices,
-                                                 std::size_t total_bytes,
-                                                 bool has_device_slice,
-                                                 int device_id,
-                                                 io_op_type operation)
+  static void fail_unsubmitted_slices(std::vector<prepared_io_slice>& pending) noexcept
   {
-    // A device slice on the per-thread default stream must be ordered against
-    // THIS thread's stream before a reactor worker sees it.
-    if (has_device_slice) { detail::resolve_default_streams(slices); }
-
-    // One call site issues one priority, so the first slice speaks for the
-    // request; stamp the resolved value on every slice so each queue entry
-    // built below carries it.
-    auto const priority = request_priority(slices);
-    for (auto& slice : slices) {
-      slice.priority = priority;
-    }
-
-    // Slices of different classes (see slice_class) are routed separately, all under the
-    // request's one coordinator.  A request of one class -- every request of a backend that
-    // does not classify -- is routed as a whole, exactly as before.
-    std::vector<std::pair<std::size_t, std::size_t>> spans;  // [first, last) per class
-    {
-      auto const first_class = slice_class(typed, slices.front());
-      bool mixed             = false;
-      for (std::size_t i = 1; i < slices.size() && !mixed; ++i) {
-        mixed = slice_class(typed, slices[i]) != first_class;
+    for (auto& slice : pending) {
+      if (slice.on_complete != nullptr) {
+        detail::completion_callback_scope cb_guard;
+        (*slice.on_complete)(slice.h_buffer.fragments(), false);
+        slice.on_complete.reset();
       }
-      if (!mixed) {
-        spans.emplace_back(0, slices.size());
-      } else {
-        std::vector<std::size_t> classes(slices.size());
-        std::vector<std::size_t> order(slices.size());
-        for (std::size_t i = 0; i < slices.size(); ++i) {
-          classes[i] = slice_class(typed, slices[i]);
-          order[i]   = i;
-        }
-        std::stable_sort(order.begin(), order.end(), [&classes](std::size_t a, std::size_t b) {
-          return classes[a] < classes[b];
-        });
-        std::vector<prepared_io_slice> sorted;
-        sorted.reserve(slices.size());
-        spans.reserve(slices.size());
-        for (std::size_t i = 0; i < order.size(); ++i) {
-          if (i == 0 || classes[order[i]] != classes[order[i - 1]]) spans.emplace_back(i, i);
-          spans.back().second = i + 1;
-        }
-        // Nothing below throws: the slices move only once every allocation succeeded.
-        for (auto const index : order) {
-          sorted.push_back(std::move(slices[index]));
-        }
-        slices = std::move(sorted);
-      }
-    }
-    std::vector<std::vector<Reactor*>> routes;
-    routes.reserve(spans.size());
-    for (auto const& [first, last] : spans) {
-      std::span<prepared_io_slice const> const members{slices.data() + first, last - first};
-      auto class_device = device_id;
-      if (spans.size() > 1) {
-        // A class routes by its own first device slice's GPU (none: a host-only class).
-        class_device = -1;
-        for (auto const& slice : members) {
-          if (slice.has_device_request()) {
-            class_device = slice.d_buffer.device_id;
-            break;
-          }
-        }
-      }
-      routes.push_back(select_reactors(typed, members, operation, class_device));
-    }
-    auto coordinator = std::make_shared<grouped_coordinator>(total_bytes, slices.size());
-    {
-      io_attribution_commit commit;
-      commit.ledger   = this->attribution_ledger();
-      commit.role     = this->attribution_role();
-      commit.is_write = (operation == io_op_type::write_vector_async);
-      if (commit.is_write) {
-        commit.write_bytes = total_bytes;
-      } else {
-        for (auto const& slice : slices) {
-          if (slice.is_prefetch) {
-            commit.prefetch_bytes += slice.size();
-          } else if (slice.has_host_request() && slice.has_device_request()) {
-            commit.dual_target_bytes += slice.size();
-            if (slice.is_fragmented()) {
-              auto const frags = slice.h_buffer.fragments();
-              if (frags.size() > 1) { ++commit.dual_merged_slices; }
-              auto const chunk_bytes = this->staging_block_size();
-              if (chunk_bytes != 0 && !frags.empty()) {
-                std::size_t const file_sz = typed.size();
-                for (auto* chunk : frags) {
-                  if (chunk == nullptr) { continue; }
-                  auto const [raw_lo, raw_hi] =
-                    cache::fill_span(chunk->state.load().fill(), chunk->offset, chunk_bytes);
-                  std::size_t const hi = std::min(raw_hi, file_sz);
-                  if (raw_lo < file_sz && hi > raw_lo && raw_lo < slice.rng.end() &&
-                      hi > slice.rng.offset &&
-                      (raw_lo < slice.rng.offset || hi > slice.rng.end())) {
-                    ++commit.dual_strict_subrange_slices;
-                    break;
-                  }
-                }
-              }
-            }
-          } else if (slice.has_device_request()) {
-            commit.demand_device_bytes += slice.size();
-          } else {
-            commit.demand_host_bytes += slice.size();
-          }
-        }
-      }
-      coordinator->set_attribution(std::move(commit));
-    }
-    auto future = coordinator->get_future();
-
-    if (std::any_of(routes.begin(), routes.end(), [](auto const& r) { return r.empty(); })) {
-      auto error = std::make_exception_ptr(
-        std::runtime_error(operation == io_op_type::host_vector_async
-                             ? "mixed_readv_async_io: no available reactors"
-                             : "mixed_writev_async_io: no available reactors"));
-      for (auto& slice : slices) {
-        if (slice.on_complete != nullptr) {
-          (*slice.on_complete)(slice.h_buffer.fragments(), false);
-        }
-        coordinator->report_error(error);
-      }
-      return future;
-    }
-
-    try {
-      // A backend that does not prefer bulk I/O gets a host-only range read as
-      // several queue entries of at most range_batch_slices() slices each, not
-      // one entry holding every slice.  Coordinator credits are per slice, so
-      // the split does not change how the read settles.
-      auto const batch = !reactor_traits_t::prefers_bulk_io && !has_device_slice
-                           ? range_batch_slices()
-                           : std::size_t{0};
-
-      std::vector<std::pair<Reactor*, std::unique_ptr<grouped_io_request>>> requests;
-      for (std::size_t route = 0; route < routes.size(); ++route) {
-        auto const& reactors       = routes[route];
-        auto const [first, last]   = spans[route];
-        auto const partition_count = std::min(reactors.size(), last - first);
-        std::vector<std::vector<prepared_io_slice>> partitions(partition_count);
-        std::vector<std::size_t> partition_bytes(partition_count, 0);
-
-        // Keep the originals until every queue entry has been allocated. If an
-        // allocation fails, their callbacks can still release all claimed cache
-        // chunks and every coordinator credit can be settled.
-        for (std::size_t i = first; i < last; ++i) {
-          auto const& slice   = slices[i];
-          auto const smallest = static_cast<std::size_t>(
-            std::min_element(partition_bytes.begin(), partition_bytes.end()) -
-            partition_bytes.begin());
-          partition_bytes[smallest] += slice.size();
-          partitions[smallest].push_back(slice);
-        }
-
-        requests.reserve(requests.size() + partition_count);
-        for (std::size_t i = 0; i < partition_count; ++i) {
-          auto& partition = partitions[i];
-          if (batch == 0 || partition.size() <= batch) {
-            requests.emplace_back(
-              reactors[i], grouped_io_request::create(owner, std::move(partition), coordinator));
-            continue;
-          }
-          for (std::size_t part_first = 0; part_first < partition.size(); part_first += batch) {
-            auto const part_last = std::min(partition.size(), part_first + batch);
-            std::vector<prepared_io_slice> part(
-              std::make_move_iterator(partition.begin() + static_cast<std::ptrdiff_t>(part_first)),
-              std::make_move_iterator(partition.begin() + static_cast<std::ptrdiff_t>(part_last)));
-            requests.emplace_back(reactors[i],
-                                  grouped_io_request::create(owner, std::move(part), coordinator));
-          }
-        }
-      }
-
-      // enqueue is noexcept by reactor contract, so once publication starts
-      // ownership cannot be stranded between reactors.
-      for (auto& [reactor, request] : requests) {
-        reactor->enqueue(std::move(request));
-      }
-      return future;
-    } catch (...) {
-      auto const error = std::current_exception();
-      if (has_device_slice) on_device_dispatch_failure();
-      for (auto& slice : slices) {
-        if (slice.on_complete != nullptr) {
-          (*slice.on_complete)(slice.h_buffer.fragments(), false);
-        }
-        coordinator->report_error(error);
-      }
-      return future;
     }
   }
+
+  /**
+   * @brief Lazy thin adapter bridging native reactor-backed grouped requests into io_sender<T>.
+   *
+   * No reactor is touched until start(). Unstarted drop or pre-start cancellation settles any
+   * unsubmitted slice callbacks with false and leaves reactors untouched.
+   */
+  template <typename T>
+  class lazy_native_source final : public detail::async_source<T> {
+   public:
+    lazy_native_source(templated_ioctx* ctx,
+                       bool ctx_managed,
+                       std::weak_ptr<ioctx> ctx_weak,
+                       std::shared_ptr<io_object const> owner,
+                       std::vector<prepared_io_slice> slices,
+                       io_op_type op_type,
+                       io_priority flush_priority) noexcept
+      : _ctx(ctx),
+        _ctx_managed(ctx_managed),
+        _ctx_weak(std::move(ctx_weak)),
+        _owner(std::move(owner)),
+        _slices(std::move(slices)),
+        _op_type(op_type),
+        _flush_priority(flush_priority)
+    {
+    }
+
+    ~lazy_native_source() noexcept override
+    {
+      _coord_stop_cb.reset();
+      _coordinator.reset();
+      if (!_slices.empty()) {
+        detail::defer_destroy_scope defer_guard;
+        fail_unsubmitted_slices(_slices);
+        _slices.clear();
+      }
+    }
+
+    void request_stop() noexcept override { _stop_src.request_stop(); }
+
+    void start(detail::waiter<T>& w) noexcept override
+    {
+      if (_stop_src.stop_requested()) {
+        fail_unsubmitted_slices(_slices);
+        _slices.clear();
+        w.complete_stopped();
+        return;
+      }
+
+      if (_ctx_managed && _ctx_weak.expired()) {
+        auto err = detail::make_error_ptr_from([] {
+          return std::system_error(std::make_error_code(std::errc::operation_canceled),
+                                   "templated_ioctx: context destroyed before start");
+        });
+        fail_unsubmitted_slices(_slices);
+        _slices.clear();
+        w.complete_error(std::move(err), /*is_canceled=*/true);
+        return;
+      }
+
+      std::vector<prepared_io_slice> slices;
+      auto rollback = [&]() noexcept {
+        fail_unsubmitted_slices(_slices.empty() ? slices : _slices);
+        _slices.clear();
+      };
+      std::shared_ptr<grouped_coordinator> coordinator;
+      bool has_device_slice =
+        std::any_of(_slices.begin(), _slices.end(), [](prepared_io_slice const& s) {
+          return s.has_device_request();
+        });
+      try {
+        auto const& typed       = as_typed(*_owner);
+        std::size_t total_bytes = 0;
+        int device_id           = -1;
+        int current_device      = -1;
+
+        if (_op_type == io_op_type::host_vector_async) {
+          slices = std::move(_slices);
+          std::erase_if(slices, [&](auto& slice) {
+            if (slice.rng.size == 0 || slice.rng.offset >= typed.size()) {
+              if (slice.is_fragmented()) {
+                CUCASCADE_LOG_WARN(
+                  "templated_ioctx: dropping fragmented slice [{}, +{}) outside object '{}' of {} "
+                  "bytes; caller must clamp to EOF",
+                  slice.rng.offset,
+                  slice.rng.size,
+                  typed.object_path(),
+                  typed.size());
+              }
+              if (slice.on_complete != nullptr) {
+                detail::completion_callback_scope cb_guard;
+                (*slice.on_complete)(slice.h_buffer.fragments(), false);
+                slice.on_complete.reset();
+              }
+              return true;
+            }
+
+            slice.rng.size = std::min(slice.rng.size, typed.size() - slice.rng.offset);
+            if (slice.rng.size > std::numeric_limits<std::size_t>::max() - total_bytes) {
+              throw std::overflow_error("mixed read byte count overflow");
+            }
+            total_bytes += slice.rng.size;
+
+            if (slice.has_device_request()) {
+              has_device_slice = true;
+              if (slice.d_buffer.device_id < 0) {
+                if (current_device < 0) current_device = detail::current_cuda_device();
+                slice.d_buffer.device_id = current_device;
+              }
+              if (device_id < 0) device_id = slice.d_buffer.device_id;
+            }
+            return false;
+          });
+
+          if (slices.empty()) {
+            if constexpr (std::is_void_v<T>) {
+              w.complete_value();
+            } else {
+              w.complete_value(0);
+            }
+            return;
+          }
+        } else if (_op_type == io_op_type::write_vector_async) {
+          // The owned slices have already passed overlap and overflow checks at admission.
+          for (auto& slice : _slices) {
+            total_bytes += slice.size();
+            if (!slice.has_device_request()) continue;
+            has_device_slice = true;
+            if (slice.d_buffer.device_id < 0) {
+              if (current_device < 0) current_device = detail::current_cuda_device();
+              slice.d_buffer.device_id = current_device;
+            }
+            if (device_id < 0) device_id = slice.d_buffer.device_id;
+          }
+          // Retain logical obligations until publication. A split request may
+          // have several physical copies of the same callback.
+          slices = split_write_slices(std::move(_slices), _ctx->write_split_bytes());
+        } else {
+          slices.push_back(make_flush_slice(_flush_priority));
+        }
+
+        if (has_device_slice) { detail::resolve_default_streams(slices); }
+
+        auto const priority = request_priority(slices);
+        for (auto& slice : slices) {
+          slice.priority = priority;
+        }
+
+        std::vector<std::pair<std::size_t, std::size_t>> spans;
+        {
+          auto const first_class = _ctx->slice_class(typed, slices.front());
+          bool mixed             = false;
+          for (std::size_t i = 1; i < slices.size() && !mixed; ++i) {
+            mixed = _ctx->slice_class(typed, slices[i]) != first_class;
+          }
+          if (!mixed) {
+            spans.emplace_back(0, slices.size());
+          } else {
+            std::vector<std::size_t> classes(slices.size());
+            std::vector<std::size_t> order(slices.size());
+            for (std::size_t i = 0; i < slices.size(); ++i) {
+              classes[i] = _ctx->slice_class(typed, slices[i]);
+              order[i]   = i;
+            }
+            std::stable_sort(order.begin(), order.end(), [&classes](std::size_t a, std::size_t b) {
+              return classes[a] < classes[b];
+            });
+            std::vector<prepared_io_slice> sorted;
+            sorted.reserve(slices.size());
+            spans.reserve(slices.size());
+            for (std::size_t i = 0; i < order.size(); ++i) {
+              if (i == 0 || classes[order[i]] != classes[order[i - 1]]) spans.emplace_back(i, i);
+              spans.back().second = i + 1;
+            }
+            for (auto const index : order) {
+              sorted.push_back(std::move(slices[index]));
+            }
+            slices = std::move(sorted);
+          }
+        }
+
+        std::vector<std::vector<Reactor*>> routes;
+        routes.reserve(spans.size());
+        for (auto const& [first, last] : spans) {
+          std::span<prepared_io_slice const> const members{slices.data() + first, last - first};
+          auto class_device = device_id;
+          if (spans.size() > 1) {
+            class_device = -1;
+            for (auto const& slice : members) {
+              if (slice.has_device_request()) {
+                class_device = slice.d_buffer.device_id;
+                break;
+              }
+            }
+          }
+          routes.push_back(_ctx->select_reactors(typed, members, _op_type, class_device));
+        }
+
+        // Empty route check before creating coordinator and without firing
+        // on_device_dispatch_failure().
+        if (std::any_of(routes.begin(), routes.end(), [](auto const& r) { return r.empty(); })) {
+          auto err = detail::make_error_ptr<std::runtime_error>(
+            _op_type == io_op_type::host_vector_async
+              ? "mixed_readv_async_io: no available reactors"
+              : (_op_type == io_op_type::write_vector_async
+                   ? "mixed_writev_async_io: no available reactors"
+                   : "flush_async_io: no available reactors"));
+          if (!w.external_failure_attribution) {
+            io_attribution_commit{_ctx->attribution_ledger(), _ctx->attribution_role()}
+              .commit_failure_category(/*canceled=*/false);
+          }
+          rollback();
+          w.complete_error(std::move(err), /*is_canceled=*/false);
+          return;
+        }
+
+        coordinator = std::make_shared<grouped_coordinator>(total_bytes, slices.size());
+        coordinator->set_external_failure_attribution(w.external_failure_attribution);
+        {
+          io_attribution_commit commit;
+          commit.ledger   = _ctx->attribution_ledger();
+          commit.role     = _ctx->attribution_role();
+          commit.is_write = (_op_type == io_op_type::write_vector_async);
+          if (commit.is_write) {
+            commit.write_bytes = total_bytes;
+          } else if (_op_type == io_op_type::host_vector_async) {
+            for (auto const& slice : slices) {
+              if (slice.is_prefetch) {
+                commit.prefetch_bytes += slice.size();
+              } else if (slice.has_host_request() && slice.has_device_request()) {
+                commit.dual_target_bytes += slice.size();
+                if (slice.is_fragmented()) {
+                  auto const frags = slice.h_buffer.fragments();
+                  if (frags.size() > 1) { ++commit.dual_merged_slices; }
+                  auto const chunk_bytes = _ctx->staging_block_size();
+                  if (chunk_bytes != 0 && !frags.empty()) {
+                    std::size_t const file_sz = typed.size();
+                    for (auto* chunk : frags) {
+                      if (chunk == nullptr) { continue; }
+                      auto const [raw_lo, raw_hi] =
+                        cache::fill_span(chunk->state.load().fill(), chunk->offset, chunk_bytes);
+                      std::size_t const hi = std::min(raw_hi, file_sz);
+                      if (raw_lo < file_sz && hi > raw_lo && raw_lo < slice.rng.end() &&
+                          hi > slice.rng.offset &&
+                          (raw_lo < slice.rng.offset || hi > slice.rng.end())) {
+                        ++commit.dual_strict_subrange_slices;
+                        break;
+                      }
+                    }
+                  }
+                }
+              } else if (slice.has_device_request()) {
+                commit.demand_device_bytes += slice.size();
+              } else {
+                commit.demand_host_bytes += slice.size();
+              }
+            }
+          }
+          coordinator->set_attribution(std::move(commit));
+        }
+
+        auto future = coordinator->get_future();
+
+        auto const batch = !reactor_traits_t::prefers_bulk_io && !has_device_slice
+                             ? _ctx->range_batch_slices()
+                             : std::size_t{0};
+
+        std::vector<std::pair<Reactor*, std::unique_ptr<grouped_io_request>>> requests;
+        for (std::size_t route = 0; route < routes.size(); ++route) {
+          auto const& reactors       = routes[route];
+          auto const [first, last]   = spans[route];
+          auto const partition_count = std::min(reactors.size(), last - first);
+          std::vector<std::vector<prepared_io_slice>> partitions(partition_count);
+          std::vector<std::size_t> partition_bytes(partition_count, 0);
+
+          for (std::size_t i = first; i < last; ++i) {
+            auto const& slice   = slices[i];
+            auto const smallest = static_cast<std::size_t>(
+              std::min_element(partition_bytes.begin(), partition_bytes.end()) -
+              partition_bytes.begin());
+            partition_bytes[smallest] += slice.size();
+            partitions[smallest].push_back(slice);
+          }
+
+          requests.reserve(requests.size() + partition_count);
+          for (std::size_t i = 0; i < partition_count; ++i) {
+            auto& partition = partitions[i];
+            if (batch == 0 || partition.size() <= batch) {
+              requests.emplace_back(
+                reactors[i], grouped_io_request::create(_owner, std::move(partition), coordinator));
+              continue;
+            }
+            for (std::size_t part_first = 0; part_first < partition.size(); part_first += batch) {
+              auto const part_last = std::min(partition.size(), part_first + batch);
+              std::vector<prepared_io_slice> part(
+                std::make_move_iterator(partition.begin() +
+                                        static_cast<std::ptrdiff_t>(part_first)),
+                std::make_move_iterator(partition.begin() +
+                                        static_cast<std::ptrdiff_t>(part_last)));
+              requests.emplace_back(
+                reactors[i], grouped_io_request::create(_owner, std::move(part), coordinator));
+            }
+          }
+        }
+
+        // Construct the exact terminal type required by semi_future::install_callback before
+        // publishing so installation is move-only and non-allocating.
+        using terminal_type = exec::invocable<void(exec::try_t<std::size_t>&&) &&>;
+        auto* raw           = this;
+        detail::source_ref<T> self_keep(this, detail::retain_ref);
+        terminal_type terminal{
+          [raw, self = std::move(self_keep)](exec::try_t<std::size_t>&& outcome) mutable noexcept {
+            detail::defer_destroy_scope defer_guard;
+            bool stopped     = false;
+            bool is_canceled = false;
+            if (auto c = raw->_coordinator.lock()) {
+              stopped = c->settled_as_stopped();
+              // The coordinator ranked the original status before formatting. A canceled
+              // operation may carry bad_alloc here. A broken promise has no live coordinator.
+              is_canceled = outcome.has_exception() && !c->has_error();
+            }
+            raw->_coord_stop_cb.reset();
+            raw->_coordinator.reset();
+            auto* waiter = raw->_waiter;
+            self.reset();
+            if (outcome.has_exception()) {
+              waiter->complete_error(std::move(outcome).exception(), is_canceled);
+            } else if (stopped) {
+              waiter->complete_stopped();
+            } else {
+              if constexpr (std::is_void_v<T>) {
+                waiter->complete_value();
+              } else {
+                waiter->complete_value(std::move(outcome).value());
+              }
+            }
+          }};
+
+        // Nothing below can throw. Bind stop bridging and re-check pre-stop before publishing.
+        _waiter      = &w;
+        _coordinator = coordinator;
+        _coord_stop_cb.emplace(_stop_src.get_token(), coord_stop_fn{_coordinator});
+        if (_stop_src.stop_requested()) {
+          _coord_stop_cb.reset();
+          _coordinator.reset();
+          rollback();
+          coordinator->abandon_silent();
+          w.complete_stopped();
+          return;
+        }
+
+        // Last step before reactor publication: install the pre-built terminal, then hand every
+        // grouped_io_request to its noexcept reactor->enqueue().
+        _slices.clear();
+        std::move(future).install_callback(std::move(terminal));
+        for (auto& [reactor, request] : requests) {
+          reactor->enqueue(std::move(request));
+        }
+        return;
+      } catch (...) {
+        auto error = std::current_exception();
+        if (!error) { error = detail::fallback_bad_alloc_ptr(); }
+        if (has_device_slice) _ctx->on_device_dispatch_failure();
+        rollback();
+        if (coordinator) {
+          _coord_stop_cb.reset();
+          _coordinator.reset();
+          coordinator->abandon_with_error(error);
+        } else if (!w.external_failure_attribution) {
+          io_attribution_commit{_ctx->attribution_ledger(), _ctx->attribution_role()}
+            .commit_failure(error);
+        }
+        w.complete_error(std::move(error), /*is_canceled=*/false);
+      }
+    }
+
+   private:
+    struct coord_stop_fn {
+      std::weak_ptr<grouped_coordinator> coord;
+      void operator()() const noexcept
+      {
+        if (auto c = coord.lock()) { c->request_stop(); }
+      }
+    };
+
+    templated_ioctx* _ctx{nullptr};
+    bool _ctx_managed{false};
+    std::weak_ptr<ioctx> _ctx_weak;
+    std::shared_ptr<io_object const> _owner;
+    std::vector<prepared_io_slice> _slices;
+    io_op_type _op_type{io_op_type::host_vector_async};
+    io_priority _flush_priority{io_priority::high};
+    detail::waiter<T>* _waiter{nullptr};
+    stdexec::inplace_stop_source _stop_src;
+    // Weak reference avoids a cycle with `grouped_coordinator::_promise` (which owns `terminal`
+    // holding `self_keep` to this source) so dropping an uncompleted request still fires
+    // broken_promise. Declared before `_coord_stop_cb` so the callback unregisters first.
+    std::weak_ptr<grouped_coordinator> _coordinator;
+    std::optional<stdexec::inplace_stop_callback<coord_stop_fn>> _coord_stop_cb;
+  };
 
   /**
    * @brief Routing class of @p slice: slices of one request with different classes are
@@ -944,7 +1109,7 @@ class templated_ioctx : public ioctx {
     result.reserve(slices.size());
     for (auto& slice : slices) {
       if (slice.size() <= piece) {
-        result.push_back(std::move(slice));
+        result.push_back(slice);
         continue;
       }
       auto const begin = slice.offset();

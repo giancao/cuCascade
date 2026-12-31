@@ -45,8 +45,8 @@
 #include "io/rest/errc.hpp"
 #include "rest_contract_test_utils.hpp"
 #include "utils/allocation_counter.hpp"
+#include "utils/sender_test_helpers.hpp"
 
-#include <cucascade/exec/semi_future.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/rest/rest_ioctx.hpp>
 #include <cucascade/io/types.hpp>
@@ -154,7 +154,7 @@ std::vector<std::uint8_t> read_range(probed_ioctx& ioctx,
 {
   std::vector<std::uint8_t> out(size);
   std::vector<slice> slices{slice{offset, size, out.data()}};
-  REQUIRE(std::move(ioctx.host_readv_async_io(object, slices)).get(30s) == size);
+  REQUIRE(cucascade::test::sync_wait_for(ioctx.host_readv_async_io(object, slices), 30s) == size);
   return out;
 }
 
@@ -202,22 +202,22 @@ TEST_CASE("rest demand reads run ahead of a queued prefetch backlog", "[rest][e2
   auto object = fx.ioctx->open_io_object("s3://priority-bucket/object.bin", payload.size());
 
   std::vector<std::vector<std::uint8_t>> low_out(n_low, std::vector<std::uint8_t>(piece));
-  std::vector<cucascade::exec::semi_future<std::size_t>> lows;
+  std::vector<cucascade::test::started_sender<std::size_t>> lows;
   for (std::size_t i = 0; i < n_low; ++i) {
-    lows.push_back(
-      fx.ioctx->host_read_async_io(*object, i * piece, piece, low_out[i].data(), io_priority::low));
+    lows.push_back(cucascade::test::start_sender(fx.ioctx->host_read_async_io(
+      *object, i * piece, piece, low_out[i].data(), io_priority::low)));
   }
   std::vector<std::uint8_t> high_out(piece);
-  auto high =
-    fx.ioctx->host_read_async_io(*object, n_low * piece, piece, high_out.data(), io_priority::high);
+  auto high = cucascade::test::start_sender(fx.ioctx->host_read_async_io(
+    *object, n_low * piece, piece, high_out.data(), io_priority::high));
   // Count the low reads that finished before the demand read did.
   std::size_t lows_before_high = 0;
-  REQUIRE(std::move(high).get(30s) == piece);
+  REQUIRE(high.wait_get(30s) == piece);
   for (auto& low : lows) {
-    if (low.is_ready()) { ++lows_before_high; }
+    if (low.is_done()) { ++lows_before_high; }
   }
   for (std::size_t i = 0; i < n_low; ++i) {
-    REQUIRE(std::move(lows[i]).get(30s) == piece);
+    REQUIRE(lows[i].wait_get(30s) == piece);
     require_rest_bytes_equal(low_out[i], {payload.data() + i * piece, piece});
   }
   require_rest_bytes_equal(high_out, {payload.data() + n_low * piece, piece});
@@ -483,12 +483,13 @@ TEST_CASE("rest device reads park on exhausted pinned staging until this reactor
     auto object = fx.ioctx->open_io_object("s3://staging-bucket/object.bin", payload.size());
     rmm::cuda_stream stream;
     rmm::device_buffer destination(payload.size(), stream);
-    auto read = fx.ioctx->device_read_async_io(*object,
-                                               0,
-                                               payload.size(),
-                                               static_cast<std::uint8_t*>(destination.data()),
-                                               ::cuda::stream_ref{stream.value()});
-    REQUIRE(std::move(read).get(30s) == payload.size());
+    REQUIRE(cucascade::test::sync_wait_for(
+              fx.ioctx->device_read_async_io(*object,
+                                             0,
+                                             payload.size(),
+                                             static_cast<std::uint8_t*>(destination.data()),
+                                             ::cuda::stream_ref{stream.value()}),
+              30s) == payload.size());
     require_rest_bytes_equal(rest_device_bytes(destination.data(), payload.size(), stream.value()),
                              payload);
     auto const stats = fx.ioctx->reactor_stats();
@@ -523,11 +524,12 @@ TEST_CASE("rest device reads park on exhausted pinned staging until this reactor
                 std::this_thread::sleep_for(*t);
               },
               hold) == cudaSuccess);
-    auto first = fx.ioctx->device_read_async_io(*object,
-                                                0,
-                                                1UL << 20,
-                                                static_cast<std::uint8_t*>(destination.data()),
-                                                ::cuda::stream_ref{stream.value()});
+    auto first = cucascade::test::start_sender(
+      fx.ioctx->device_read_async_io(*object,
+                                     0,
+                                     1UL << 20,
+                                     static_cast<std::uint8_t*>(destination.data()),
+                                     ::cuda::stream_ref{stream.value()}));
     REQUIRE(wait_for_stats(*fx.ioctx, [](transport_stats const& s) {
               return s.h2d_copies >= 1;
             }).h2d_copies == 1);
@@ -536,12 +538,12 @@ TEST_CASE("rest device reads park on exhausted pinned staging until this reactor
       slices.push_back(
         slice{i << 20, 1UL << 20, static_cast<std::uint8_t*>(destination.data()) + (i << 20)});
     }
-    auto rest =
-      fx.ioctx->device_readv_async_io(*object, slices, ::cuda::stream_ref{stream.value()});
+    auto rest = cucascade::test::start_sender(
+      fx.ioctx->device_readv_async_io(*object, slices, ::cuda::stream_ref{stream.value()}));
     std::this_thread::sleep_for(300ms);  // the first slice parks; the rest must stay queued
     CHECK(fx.ioctx->queued(0) >= (8UL << 20));
-    REQUIRE(std::move(first).get(30s) == (1UL << 20));
-    REQUIRE(std::move(rest).get(30s) == payload.size());
+    REQUIRE(first.wait_get(30s) == (1UL << 20));
+    REQUIRE(rest.wait_get(30s) == payload.size());
     require_rest_bytes_equal(rest_device_bytes(destination.data(), payload.size(), stream.value()),
                              payload);
     auto const stats = fx.ioctx->reactor_stats();
@@ -561,22 +563,25 @@ TEST_CASE("rest device reads park on exhausted pinned staging until this reactor
     auto object = fx.ioctx->open_io_object("s3://staging-bucket/object.bin", payload.size());
     rmm::cuda_stream stream;
     rmm::device_buffer destination(payload.size(), stream);
-    auto too_big = fx.ioctx->device_read_async_io(*object,
-                                                  0,
-                                                  payload.size(),
-                                                  static_cast<std::uint8_t*>(destination.data()),
-                                                  ::cuda::stream_ref{stream.value()});
-    CHECK_THROWS_AS(std::move(too_big).get(10s), rmm::out_of_memory);
+    CHECK_THROWS_AS(cucascade::test::sync_wait_for(
+                      fx.ioctx->device_read_async_io(*object,
+                                                     0,
+                                                     payload.size(),
+                                                     static_cast<std::uint8_t*>(destination.data()),
+                                                     ::cuda::stream_ref{stream.value()}),
+                      10s),
+                    rmm::out_of_memory);
     CHECK(server.get_count() == 0);
     CHECK(available_after_release(mr, capacity) == capacity);
     // The reactor stays usable: a read that fits is staged and lands.
     constexpr std::size_t fits = 512UL << 10;
-    auto ok                    = fx.ioctx->device_read_async_io(*object,
+    REQUIRE(cucascade::test::sync_wait_for(
+              fx.ioctx->device_read_async_io(*object,
                                              8192,
                                              fits,
                                              static_cast<std::uint8_t*>(destination.data()),
-                                             ::cuda::stream_ref{stream.value()});
-    REQUIRE(std::move(ok).get(10s) == fits);
+                                             ::cuda::stream_ref{stream.value()}),
+              10s) == fits);
     require_rest_bytes_equal(rest_device_bytes(destination.data(), fits, stream.value()),
                              {payload.data() + 8192, fits});
   }
@@ -620,8 +625,8 @@ TEST_CASE("rest device reads: a parked read does not strand a staged retry behin
   rmm::device_buffer destination(payload.size(), stream);
   auto* const dst = static_cast<std::uint8_t*>(destination.data());
 
-  auto r =
-    fx.ioctx->device_read_async_io(*retry, 0, block_size, dst, ::cuda::stream_ref{stream.value()});
+  auto r = cucascade::test::start_sender(
+    fx.ioctx->device_read_async_io(*retry, 0, block_size, dst, ::cuda::stream_ref{stream.value()}));
   auto const deadline = std::chrono::steady_clock::now() + 5s;
   while (server.get_count("retry.bin") == 0 && std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(1ms);
@@ -637,24 +642,25 @@ TEST_CASE("rest device reads: a parked read does not strand a staged retry behin
               std::this_thread::sleep_for(*t);
             },
             hold) == cudaSuccess);
-  auto c = fx.ioctx->device_read_async_io(
-    *copy, block_size, block_size, dst + block_size, ::cuda::stream_ref{held.value()});
+  auto c = cucascade::test::start_sender(fx.ioctx->device_read_async_io(
+    *copy, block_size, block_size, dst + block_size, ::cuda::stream_ref{held.value()}));
   REQUIRE(wait_for_stats(*fx.ioctx, [](transport_stats const& s) {
             return s.h2d_copies >= 1;
           }).h2d_copies == 1);
 
-  auto w = fx.ioctx->device_read_async_io(*wide,
-                                          2 * block_size,
-                                          2 * block_size,
-                                          dst + 2 * block_size,
-                                          ::cuda::stream_ref{stream.value()});
+  auto w = cucascade::test::start_sender(
+    fx.ioctx->device_read_async_io(*wide,
+                                   2 * block_size,
+                                   2 * block_size,
+                                   dst + 2 * block_size,
+                                   ::cuda::stream_ref{stream.value()}));
   REQUIRE(wait_for_stats(*fx.ioctx, [](transport_stats const& s) {
             return s.staging_waits >= 1;
           }).staging_waits >= 1);
 
-  CHECK(std::move(r).get(20s) == block_size);
-  CHECK(std::move(c).get(20s) == block_size);
-  CHECK(std::move(w).get(20s) == 2 * block_size);
+  CHECK(r.wait_get(20s) == block_size);
+  CHECK(c.wait_get(20s) == block_size);
+  CHECK(w.wait_get(20s) == 2 * block_size);
   require_rest_bytes_equal(rest_device_bytes(destination.data(), payload.size(), stream.value()),
                            payload);
   CHECK(server.get_count("retry.bin") == 2);
@@ -710,8 +716,8 @@ TEST_CASE("rest demand reads alternate with a stream of metadata calls on one co
 
   std::vector<std::uint8_t> out(4096);
   auto const started = std::chrono::steady_clock::now();
-  auto read          = fx.ioctx->host_read_async_io(*object, 0, out.size(), out.data());
-  REQUIRE(std::move(read).get(5s) == out.size());
+  REQUIRE(cucascade::test::sync_wait_for(
+            fx.ioctx->host_read_async_io(*object, 0, out.size(), out.data()), 5s) == out.size());
   auto const elapsed = std::chrono::steady_clock::now() - started;
   require_rest_bytes_equal(out, {payload.data(), out.size()});
   // A HEAD takes ~20 ms here; strict control-first would hold the read until the callers stop.
@@ -766,17 +772,12 @@ thread_local std::optional<cucascade::test::scoped_allocation_counter> faulting_
 
 /// Wait for @p f to settle; @return true when it delivered @p expected bytes, false when it
 /// failed.  Fails the test when it never settles.
-bool settles(cucascade::exec::semi_future<std::size_t>&& f,
-             std::size_t expected,
-             std::string* error = nullptr)
+bool settles(cucascade::io::bytes_sender&& s, std::size_t expected, std::string* error = nullptr)
 {
-  auto const deadline = std::chrono::steady_clock::now() + 10s;
-  while (!f.is_ready() && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(1ms);
-  }
-  REQUIRE(f.is_ready());
+  auto op = cucascade::test::start_sender(std::move(s));
+  REQUIRE(op.wait_for(10s));
   try {
-    return std::move(f).get() == expected;
+    return op.wait_get(10s) == expected;
   } catch (std::exception const& e) {
     if (error != nullptr) { *error = e.what(); }
     return false;
@@ -954,13 +955,13 @@ TEST_CASE("rest device reads on a null stream order after the legacy default str
   hold_stream(cudaStreamLegacy, 300ms);
   REQUIRE(cudaMemsetAsync(destination, 0, payload.size(), cudaStreamLegacy) == cudaSuccess);
   cudaStream_t const handle = null_handle ? cudaStream_t{nullptr} : cudaStreamLegacy;
-  CHECK(fx.ioctx
-          ->device_read_async_io(*object,
-                                 0,
-                                 payload.size(),
-                                 static_cast<std::uint8_t*>(destination),
-                                 ::cuda::stream_ref{handle})
-          .get(30s) == payload.size());
+  CHECK(cucascade::test::sync_wait_for(
+          fx.ioctx->device_read_async_io(*object,
+                                         0,
+                                         payload.size(),
+                                         static_cast<std::uint8_t*>(destination),
+                                         ::cuda::stream_ref{handle}),
+          30s) == payload.size());
   REQUIRE(cudaStreamSynchronize(cudaStreamLegacy) == cudaSuccess);
   require_rest_bytes_equal(device_bytes_elsewhere(destination, payload.size()), payload);
   REQUIRE(cudaFree(destination) == cudaSuccess);
@@ -991,22 +992,23 @@ TEST_CASE("rest device reads land on every GPU", "[rest][e2e][gpu][multi_gpu]")
   REQUIRE(cudaGetDevice(&previous) == cudaSuccess);
   std::vector<void*> destinations(static_cast<std::size_t>(devices), nullptr);
   std::vector<cudaStream_t> streams(static_cast<std::size_t>(devices), nullptr);
-  std::vector<cucascade::exec::semi_future<std::size_t>> futures;
+  std::vector<cucascade::test::started_sender<std::size_t>> ops;
   for (int d = 0; d < devices; ++d) {
     auto const i = static_cast<std::size_t>(d);
     REQUIRE(cudaSetDevice(d) == cudaSuccess);
     REQUIRE(cudaStreamCreateWithFlags(&streams[i], cudaStreamNonBlocking) == cudaSuccess);
     REQUIRE(cudaMalloc(&destinations[i], payload.size()) == cudaSuccess);
     REQUIRE(cudaMemset(destinations[i], 0, payload.size()) == cudaSuccess);
-    futures.push_back(fx.ioctx->device_read_async_io(*object,
-                                                     0,
-                                                     payload.size(),
-                                                     static_cast<std::uint8_t*>(destinations[i]),
-                                                     ::cuda::stream_ref{streams[i]}));
+    ops.push_back(cucascade::test::start_sender(
+      fx.ioctx->device_read_async_io(*object,
+                                     0,
+                                     payload.size(),
+                                     static_cast<std::uint8_t*>(destinations[i]),
+                                     ::cuda::stream_ref{streams[i]})));
   }
   REQUIRE(cudaSetDevice(previous) == cudaSuccess);
-  for (auto& future : futures) {
-    CHECK(std::move(future).get(60s) == payload.size());
+  for (auto& op : ops) {
+    CHECK(op.wait_get(60s) == payload.size());
   }
   for (int d = 0; d < devices; ++d) {
     auto const i = static_cast<std::size_t>(d);

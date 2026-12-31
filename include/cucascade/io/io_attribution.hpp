@@ -250,6 +250,20 @@ struct io_attribution_commit {
     if (role != io_attribution_role::none) { apply(global_attribution_ledger(role)); }
   }
 
+  void commit_failure_category(bool canceled) const noexcept
+  {
+    if (!active()) { return; }
+    auto apply = [&](io_attribution_ledger& target) noexcept {
+      if (canceled) {
+        target.record_canceled();
+      } else {
+        target.record_error();
+      }
+    };
+    apply(*ledger);
+    if (role != io_attribution_role::none) { apply(global_attribution_ledger(role)); }
+  }
+
   void commit_failure(std::exception_ptr const& error) const noexcept
   {
     if (!active()) { return; }
@@ -262,15 +276,7 @@ struct io_attribution_commit {
       } catch (...) {
       }
     }
-    auto apply = [&](io_attribution_ledger& target) noexcept {
-      if (canceled) {
-        target.record_canceled();
-      } else {
-        target.record_error();
-      }
-    };
-    apply(*ledger);
-    if (role != io_attribution_role::none) { apply(global_attribution_ledger(role)); }
+    commit_failure_category(canceled);
   }
 };
 

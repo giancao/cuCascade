@@ -35,9 +35,9 @@
 // (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN,
 // AWS_DEFAULT_REGION, AWS_ENDPOINT_URL).
 
+#include "concurrent_sender_batch.hpp"
 #include "parquet_metadata_compat.hpp"
 
-#include <cucascade/exec/semi_future.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/rest/authorizer.hpp>
 #include <cucascade/io/rest/rest_ioctx.hpp>
@@ -68,6 +68,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <future>
 #include <iomanip>
 #include <iostream>
@@ -136,6 +137,7 @@ static bool apply_override(std::string const& key,
   auto ull = [&val] { return static_cast<std::size_t>(std::stoull(val)); };
   if (key == "n_threads") {
     n_threads = ull();
+    if (!n_threads) throw std::invalid_argument("n_threads must be positive");
   } else if (key == "max_connections") {
     cfg.max_connections = ull();
   } else {
@@ -253,7 +255,7 @@ struct coalesced_range {
 };
 
 int main(int argc, char** argv)
-{
+try {
   if (argc < 6) {
     usage(argv[0]);
     return 1;
@@ -503,67 +505,61 @@ int main(int argc, char** argv)
   // -- Timed run --------------------------------------------------------------
   //
   // Partition the coalesced ranges into contiguous [lo, hi) slices, one per
-  // worker.  Each worker issues its reads (collecting futures) then blocks on
+  // worker.  Each worker starts its reads then blocks on
   // them at the end, so the region measures overlapped in-flight I/O.
 
   double ms = time_ms([&] {
-    std::vector<std::thread> workers;
-    workers.reserve(n_threads_eff);
-    size_t const base = ranges.size() / n_threads_eff;
-    size_t const rem  = ranges.size() % n_threads_eff;
+    cucascade::bench::read_in_parallel(ranges.size(), n_threads_eff, [&](size_t lo, size_t hi) {
+      using cucascade::bench::concurrent_sender_batch;
+      rmm::cuda_stream stream;
 
-    size_t lo = 0;
-    for (size_t t = 0; t < n_threads_eff; ++t) {
-      size_t const count = base + (t < rem ? 1 : 0);
-      size_t const hi    = lo + count;
-      workers.emplace_back([&, lo, hi] {
-        rmm::cuda_stream stream;  // per-worker stream for device reads
-
-        if (dest == Dest::host) {
-          // Vector I/O: one host_read_ranges_async_io per object, over that
-          // object's segments.  Segment vectors must outlive the futures.
-          std::vector<std::vector<cucascade::io::io_object_segment>> seg_sets;
-          std::vector<cucascade::exec::semi_future<size_t>> futs;
-          size_t cur_obj = SIZE_MAX;
-          for (size_t i = lo; i < hi; ++i) {
-            auto const& r = ranges[i];
-            if (r.obj_idx != cur_obj) {
-              seg_sets.emplace_back();
-              cur_obj = r.obj_idx;
-            }
-            seg_sets.back().push_back(cucascade::io::io_object_segment{r.offset, r.size, dsts[i]});
+      if (dest == Dest::host) {
+        // Vector I/O: one host_readv_async_io per object, over that object's
+        // slices.  Slice vectors must outlive the in-flight operations.
+        std::vector<std::vector<cucascade::io::slice>> seg_sets;
+        size_t cur_obj = SIZE_MAX;
+        for (size_t i = lo; i < hi; ++i) {
+          auto const& r = ranges[i];
+          if (r.obj_idx != cur_obj) {
+            seg_sets.emplace_back();
+            cur_obj = r.obj_idx;
           }
-          size_t set = 0;
-          cur_obj    = SIZE_MAX;
-          for (size_t i = lo; i < hi; ++i) {
-            if (ranges[i].obj_idx != cur_obj) {
-              cur_obj   = ranges[i].obj_idx;
-              auto& seg = seg_sets[set++];
-              futs.push_back(io_ctx->host_read_ranges_async_io(
-                *io_objects[cur_obj], std::span<cucascade::io::io_object_segment>(seg)));
-            }
-          }
-          for (auto& f : futs)
-            std::move(f).get();
-        } else {
-          // Reactor-staged device read: one device_read_async per range (the
-          // reactor manages its own pinned bounce slots).
-          std::vector<cucascade::exec::semi_future<size_t>> futs;
-          futs.reserve(hi - lo);
-          for (size_t i = lo; i < hi; ++i) {
-            auto const& r = ranges[i];
-            futs.push_back(
-              io_ctx->device_read_async(*io_objects[r.obj_idx], r.offset, r.size, dsts[i], stream));
-          }
-          for (auto& f : futs)
-            std::move(f).get();
-          stream.synchronize();
+          seg_sets.back().push_back(cucascade::io::slice{r.offset, r.size, dsts[i]});
         }
-      });
-      lo = hi;
-    }
-    for (auto& w : workers)
-      w.join();
+        concurrent_sender_batch batch(seg_sets.size());
+        size_t set = 0;
+        cur_obj    = SIZE_MAX;
+        for (size_t i = lo; i < hi; ++i) {
+          if (ranges[i].obj_idx != cur_obj) {
+            cur_obj              = ranges[i].obj_idx;
+            auto& seg            = seg_sets[set];
+            std::size_t expected = 0;
+            for (auto const& slice : seg) {
+              expected += slice.size();
+            }
+            batch.start(set,
+                        expected,
+                        io_ctx->host_readv_async_io(*io_objects[cur_obj],
+                                                    std::span<cucascade::io::slice const>(seg)));
+            ++set;
+          }
+        }
+        batch.wait();
+      } else {
+        // Reactor-staged device read: one device_read_async per range (the
+        // reactor manages its own pinned bounce slots).
+        concurrent_sender_batch batch(hi - lo);
+        for (size_t i = lo; i < hi; ++i) {
+          auto const& r = ranges[i];
+          batch.start(
+            i - lo,
+            r.size,
+            io_ctx->device_read_async(*io_objects[r.obj_idx], r.offset, r.size, dsts[i], stream));
+        }
+        batch.wait();
+        stream.synchronize();
+      }
+    });
   });
 
   double const gib   = static_cast<double>(total_range_bytes) / (1024.0 * 1024.0 * 1024.0);
@@ -576,4 +572,7 @@ int main(int argc, char** argv)
 
   if (io_ctx) { io_ctx->shutdown(); }
   return 0;
+} catch (std::exception const& e) {
+  std::cerr << "benchmark failed: " << e.what() << '\n';
+  return 1;
 }

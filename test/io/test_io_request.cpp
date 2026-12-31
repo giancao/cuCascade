@@ -16,6 +16,8 @@
  * limitations under the License.
  */
 
+#include "utils/allocation_counter.hpp"
+
 #include <cucascade/error.hpp>
 #include <cucascade/exec/cuda_event_completion_poll.hpp>
 #include <cucascade/io/io_request.hpp>
@@ -24,8 +26,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <exception>
 #include <memory>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <thread>
@@ -60,6 +64,55 @@ TEST_CASE("slice expansion adds credits before children complete", "[io][coordin
   }
   CHECK(future.is_ready());
   CHECK(std::move(future).get(2s) == 4096);
+}
+
+TEST_CASE("the last native credit closes the stop window before future retrieval (CE-3)",
+          "[io][coordinator][io_sender]")
+{
+  grouped_coordinator coordinator{64, 1};
+  coordinator.on_complete();
+  coordinator.request_stop();
+  CHECK(coordinator.tasks_remaining() == 0);
+  CHECK_FALSE(coordinator.stop_requested());
+  CHECK(coordinator.get_future().get(2s) == 64);
+  CHECK_FALSE(coordinator.settled_as_stopped());
+}
+
+TEST_CASE("stop before drain wins over an earlier backend cancellation (CE-3)",
+          "[io][coordinator][io_sender]")
+{
+  grouped_coordinator coordinator{64, 2};
+  auto future = coordinator.get_future();
+  coordinator.report_error(std::make_error_code(std::errc::operation_canceled));
+  coordinator.request_stop();
+  CHECK_FALSE(future.is_ready());
+  coordinator.on_complete();
+  CHECK(std::move(future).get(2s) == 0);
+  CHECK(coordinator.settled_as_stopped());
+}
+
+TEST_CASE("draining native credits can upgrade a stop to a real failure (CE-3)",
+          "[io][coordinator][io_sender]")
+{
+  grouped_coordinator coordinator{64, 2};
+  auto future = coordinator.get_future();
+  coordinator.request_stop();
+  CHECK_FALSE(coordinator.should_continue());
+  coordinator.report_stopped();
+  CHECK_FALSE(future.is_ready());
+
+  SECTION("ordinary error")
+  {
+    coordinator.report_error(std::make_exception_ptr(std::runtime_error("late failure")));
+    CHECK_THROWS_WITH(std::move(future).get(2s), "late failure");
+  }
+  SECTION("fatal CUDA status")
+  {
+    coordinator.report_error(cudaErrorECCUncorrectable);
+    CHECK_THROWS_AS(std::move(future).get(2s), cucascade::cuda_status_error);
+  }
+  CHECK(coordinator.has_error());
+  CHECK_FALSE(coordinator.settled_as_stopped());
 }
 
 TEST_CASE("the first error stops dispatch but fulfillment waits for drain", "[io][coordinator]")
@@ -211,6 +264,47 @@ TEST_CASE("cached copy lanes keep device identity and wait for installed callbac
   CHECK(retired == 2);
 }
 
+TEST_CASE("lane commit reports sync failure and keeps the original installation error",
+          "[io][coordinator][cache]")
+{
+  using namespace cucascade::exec;
+  auto const cached       = GENERATE(false, true);
+  cudaError_t sync_status = cudaErrorECCUncorrectable;
+  auto const stream       = reinterpret_cast<cudaStream_t>(&sync_status);
+  detail::completion_cuda_api api;
+  api.add_callback = [](cudaStream_t, cudaStreamCallback_t, void*, unsigned) {
+    return cudaErrorMemoryAllocation;
+  };
+  api.synchronize = [](cudaStream_t s) { return *reinterpret_cast<cudaError_t*>(s); };
+
+  cuda_event_completion_poll poll(api);
+  auto& lane  = cached ? detail::device_lanes::get(poll, stream, 0) : poll.lane_for(stream);
+  int retired = 0;
+  cudaError_t observed = cudaSuccess;
+  {
+    auto sub = lane.begin();
+    sub.on_retire([&](cudaError_t status) noexcept {
+      ++retired;
+      observed = status;
+    });
+    auto const rc = sub.commit();
+    CHECK(rc == cudaErrorECCUncorrectable);
+    CHECK(sub.commit() == rc);
+    if (cached) { detail::device_lanes::publish_failure(lane, rc); }
+  }
+  CHECK(lane.enqueue_error() == cudaErrorMemoryAllocation);
+  CHECK(lane.fault_error() == cudaErrorECCUncorrectable);
+  CHECK(lane.drain() == 0);
+  CHECK(retired == 0);
+  sync_status = cudaSuccess;
+  CHECK(lane.quiesce() == cudaSuccess);
+  CHECK(retired == 1);
+  CHECK(observed == (cached ? cudaErrorECCUncorrectable : cudaErrorMemoryAllocation));
+  CHECK(lane.enqueue_error() == cudaErrorMemoryAllocation);
+  CHECK(lane.fault_error() == cudaErrorECCUncorrectable);
+  CHECK(lane.drain() == 0);
+}
+
 TEST_CASE("cached copy lane waits for proven DMA stop on non-terminal commit failure (B01)",
           "[io][coordinator][cache]")
 {
@@ -299,4 +393,115 @@ TEST_CASE("cached copy lane waits for proven DMA stop on non-terminal commit fai
     CHECK(retired == 1);
     CHECK(observed_status == cudaErrorIllegalAddress);
   }
+
+  SECTION(
+    "ECCUncorrectable on tail query defers retirement until DMA stop then delivers ECC (CE-5)")
+  {
+    mock_stream_state state{};
+    auto const stream = reinterpret_cast<cudaStream_t>(&state);
+    detail::completion_cuda_api api;
+    api.add_callback = [](cudaStream_t, cudaStreamCallback_t, void*, unsigned) {
+      return cudaErrorMemoryAllocation;
+    };
+    api.synchronize = [](cudaStream_t s) {
+      return reinterpret_cast<mock_stream_state*>(s)->query_status.load(
+               std::memory_order_acquire) == cudaSuccess
+               ? cudaSuccess
+               : cudaErrorInvalidValue;
+    };
+    api.query = [](cudaStream_t s) {
+      return reinterpret_cast<mock_stream_state*>(s)->query_status.load(std::memory_order_acquire);
+    };
+
+    cuda_event_completion_poll poll(api);
+    auto& lane                  = detail::device_lanes::get(poll, stream, 0);
+    cudaError_t observed_status = cudaSuccess;
+    int retired                 = 0;
+    {
+      auto sub = lane.begin();
+      sub.on_retire([&](cudaError_t st) noexcept {
+        observed_status = st;
+        ++retired;
+      });
+      auto const rc = sub.commit();
+      CHECK(rc == cudaErrorInvalidValue);
+      CHECK(lane.enqueue_error() == cudaErrorMemoryAllocation);
+      detail::device_lanes::publish_failure(lane, rc);
+    }
+
+    // ECCUncorrectable is fatal for reporting priority, NOT proof that DMA stopped.
+    state.query_status.store(cudaErrorECCUncorrectable, std::memory_order_release);
+    CHECK(detail::device_lanes::drain(poll) == 0);
+    CHECK(retired == 0);
+
+    // A later successful query or synchronization confirms DMA stop without losing ECC.
+    state.query_status.store(cudaSuccess, std::memory_order_release);
+    if (GENERATE(false, true)) {
+      CHECK(lane.quiesce() == cudaSuccess);
+    } else {
+      CHECK(detail::device_lanes::drain(poll) == 1);
+    }
+    CHECK(lane.enqueue_error() == cudaErrorMemoryAllocation);
+    CHECK(lane.fault_error() == cudaErrorInvalidValue);
+    CHECK(retired == 1);
+    CHECK(observed_status == cudaErrorECCUncorrectable);
+    CHECK(detail::device_lanes::drain(poll) == 0);
+  }
+}
+
+TEST_CASE("native copy descriptor OOM preserves the host exception before DMA (CE-1)",
+          "[io][coordinator][io_sender][gpu]")
+{
+  int device = -1;
+  if (cudaGetDevice(&device) != cudaSuccess) {
+    std::ignore = cudaGetLastError();
+    SKIP("requires a CUDA device");
+  }
+  auto const to_host = GENERATE(false, true);
+  auto const fail_at = GENERATE(1U, 2U, 3U);  // dst, src, size arrays in device_copy_batch
+  CAPTURE(to_host, fail_at);
+  std::uint8_t byte{};
+  iovec const entry{&byte, 1};
+  std::span<iovec const> const host{&entry, 1};
+  cucascade::io::range const range{0, 1};
+  // Only the descriptor arrays are built. No copy may reach CUDA.
+  cucascade::io::device_cpy_request request{
+    range, cucascade::io::device_buffer{&byte, ::cuda::stream_ref{cudaStream_t{nullptr}}, device}};
+  std::size_t failures{};
+  cucascade::io::device_cpy_request::submit_result result;
+  {
+    cucascade::test::scoped_allocation_counter alloc;
+    alloc.fail_from(fail_at);
+    result   = to_host ? request.copy_to_host_async_detailed(range, host)
+                       : request.copy_async_detailed(range, host);
+    failures = alloc.failed();
+  }
+  CHECK(failures == 1);
+  CHECK_FALSE(result.attempted);
+  CHECK(result.status == cudaSuccess);
+  REQUIRE(result.host_error);
+  CHECK_THROWS_AS(std::rethrow_exception(result.host_error), std::bad_alloc);
+}
+
+TEST_CASE("grouped_coordinator preserves cuda_status_error code under sustained OOM (CE-7)",
+          "[io][coordinator]")
+{
+  grouped_coordinator coordinator{64, 1};
+  auto future               = coordinator.get_future();
+  std::size_t failed_allocs = 0;
+  {
+    cucascade::test::scoped_allocation_counter alloc;
+    alloc.fail_from(1);
+    coordinator.report_error(cudaErrorIllegalAddress);
+    failed_allocs = alloc.failed();
+  }
+  CHECK(failed_allocs >= 1);
+  cudaError_t observed = cudaSuccess;
+  try {
+    std::ignore = std::move(future).get(2s);
+    FAIL("expected cuda_status_error");
+  } catch (cucascade::cuda_status_error const& e) {
+    observed = e.error_code();
+  }
+  CHECK(observed == cudaErrorIllegalAddress);
 }

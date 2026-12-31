@@ -18,6 +18,8 @@
 
 #pragma once
 
+#include <cucascade/io/io_sender.hpp>
+
 #include <future>
 #include <utility>
 
@@ -29,6 +31,14 @@ template <typename T>
 std::future<T> launched(std::future<T> read)
 {
   return std::async(std::launch::async, [read = std::move(read)]() mutable { return read.get(); });
+}
+
+template <typename T>
+std::future<T> launched(cucascade::io::io_sender<T> read)
+{
+  return std::async(std::launch::async, [read = std::move(read)]() mutable {
+    return cucascade::io::sync_wait(std::move(read));
+  });
 }
 
 }  // namespace cucascade::test

@@ -188,6 +188,11 @@ list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake/Modules")
 
 # TODO: Remove vendored FindCUDAToolkit once we require CMake 4.4
 
+# Default stdexec state so cuCascadeConfig.cmake.in never sees empty variables
+# when CUCASCADE_BUILD_IO=OFF or CUCASCADE_TOPOLOGY_ONLY=ON.
+set(CUCASCADE_STDEXEC_EXTERNAL OFF)
+set(CUCASCADE_STDEXEC_SOURCE_DIR "")
+
 # Find required packages
 find_package(CUDAToolkit REQUIRED)
 if(NOT CUCASCADE_TOPOLOGY_ONLY)
@@ -223,6 +228,22 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY)
     # layer's AES-GCM and key schedule) and SigV4's HMAC / SHA-256.
     find_package(OpenSSL REQUIRED)
 
+    # cucascade_io_thirdparty carries stdexec + swappable moodycamel + invocable
+    # (abseil) usage requirements from a single place; the io object library,
+    # its installable static/shared variants, and their in-tree consumers
+    # (cucascade-cudf, benchmarks) all inherit them by linking this target.
+    # External moodycamel/abseil targets/include dirs are wrapped in
+    # $<BUILD_INTERFACE:...> so the exported package stays clean: an installed
+    # consumer supplies its own moodycamel/abseil (as before), while stdexec
+    # usage requirements and compile definitions keep the boundary consistent.
+    add_library(cucascade_io_thirdparty INTERFACE)
+    add_library(cuCascade::cucascade_io_thirdparty ALIAS
+                cucascade_io_thirdparty)
+
+    # Single stdexec v0.11.0 source shared by cucascade_io public headers and
+    # the private KvikIO build (must precede kvikio_private.cmake).
+    include(cmake/stdexec.cmake)
+
     if(CUCASCADE_ENABLE_KVIKIO)
       include(cmake/kvikio_private.cmake)
     endif()
@@ -242,18 +263,6 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY)
     else()
       message(STATUS "cufile.h not found: cufile io backend disabled")
     endif()
-
-    # cucascade_io_thirdparty carries the swappable moodycamel + invocable
-    # (abseil) usage requirements from a single place; the io object library,
-    # its installable static/shared variants, and their in-tree consumers
-    # (cucascade-cudf, benchmarks) all inherit them by linking this target.
-    # External targets/include dirs are wrapped in $<BUILD_INTERFACE:...> so the
-    # exported package stays clean: an installed consumer supplies its own
-    # moodycamel/abseil (as before), while the propagated compile definitions
-    # keep the namespace/backend choice consistent across the boundary.
-    add_library(cucascade_io_thirdparty INTERFACE)
-    add_library(cuCascade::cucascade_io_thirdparty ALIAS
-                cucascade_io_thirdparty)
 
     # moodycamel::ConcurrentQueue — header-only lock-free MPMC queues used by
     # the reactors and the prefetching cache. Reuse a host-provided target or
@@ -716,8 +725,18 @@ if(CUCASCADE_BUILD_SHARED_LIBS)
       if(CUCASCADE_ENABLE_KVIKIO)
         target_link_libraries(cucascade_io_shared
                               PRIVATE $<BUILD_INTERFACE:cucascade_kvikio>)
-        target_link_options(cucascade_io_shared PRIVATE
-                            "LINKER:--exclude-libs,libkvikio.a")
+        target_link_options(
+          cucascade_io_shared
+          PRIVATE
+          "LINKER:--exclude-libs,libkvikio.a"
+          "LINKER:--version-script,${CMAKE_CURRENT_SOURCE_DIR}/cmake/cucascade_io_hide_kvikio.ver"
+        )
+        set_property(
+          TARGET cucascade_io_shared
+          APPEND
+          PROPERTY
+            LINK_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/cucascade_io_hide_kvikio.ver")
       endif()
       target_compile_features(cucascade_io_shared PUBLIC cxx_std_20)
 

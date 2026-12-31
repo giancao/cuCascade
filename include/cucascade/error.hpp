@@ -83,6 +83,8 @@ class cuda_status_error : public cuda_error {
   {
   }
 
+  cuda_status_error(cudaError_t status, char const* what) : cuda_error(what), _status(status) {}
+
   [[nodiscard]] cudaError_t error_code() const noexcept { return _status; }
 
  private:

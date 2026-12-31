@@ -18,10 +18,13 @@
 
 #include "cache_test_fixture.hpp"
 #include "launched_read.hpp"
+#include "utils/allocation_counter.hpp"
 #include "utils/child_test_runner.hpp"
+#include "utils/sender_test_helpers.hpp"
 
 #include <cucascade/io/advising_reader.hpp>
 #include <cucascade/io/column_admission.hpp>
+#include <cucascade/io/io_errors.hpp>
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
@@ -29,6 +32,7 @@
 #include <cuda_runtime_api.h>
 
 #include <catch2/catch_all.hpp>
+#include <stdexec/execution.hpp>
 
 #include <algorithm>
 #include <array>
@@ -137,7 +141,8 @@ TEST_CASE("device dispatch canonicalizes default stream handles before enqueue",
   allocation_stream.synchronize();
   std::array<cucascade::io::slice, 1> slices{
     cucascade::io::slice{0, read_size, static_cast<std::uint8_t*>(destination.data())}};
-  auto future = context.device_readv_async_io(*object, slices, ::cuda::stream_ref{caller_stream});
+  auto op = cucascade::test::start_sender(
+    context.device_readv_async_io(*object, slices, ::cuda::stream_ref{caller_stream}));
   held_request held;
   held.request = context.backend().wait_take(2s);
   REQUIRE(held.request != nullptr);
@@ -149,7 +154,7 @@ TEST_CASE("device dispatch canonicalizes default stream handles before enqueue",
     if (caller_stream == nullptr) { CHECK(slice.d_buffer.stream.get() == cudaStreamLegacy); }
   }
   held.complete(0x5a);
-  CHECK(std::move(future).get() == read_size);
+  CHECK(op.wait_get(5s) == read_size);
   context.shutdown();
 }
 
@@ -1497,4 +1502,245 @@ TEST_CASE("a column's replacement lowers the priority of the chunks it released"
   REQUIRE(released_paths == std::vector<std::string>{path});
   CHECK(priority_of(cache, *object, 0) == 0);
   CHECK(priority_of(cache, *object, 1) > 0);
+}
+
+TEST_CASE(
+  "unstarted cached sender drop leaks no loading state and callback re-entry bypasses "
+  "in-flight prefetch wait (CE-2/CE-5)",
+  "[cache][read-arbitration][sender]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+
+  SECTION("dropping unstarted cached read sender leaves no backend work or pinned state")
+  {
+    arbitration_fixture fixture;
+    std::array<std::uint8_t, read_size> dst{};
+    dst.fill(0xcc);
+    std::array<cucascade::io::slice, 1> slices{cucascade::io::slice{0, read_size, dst.data()}};
+    {
+      auto sender = fixture.datasource->host_read_ranges_async(slices);
+      // Drop without connecting or starting.
+    }
+    CHECK(fixture.context->backend().pending_count() == 0);
+    CHECK(std::ranges::all_of(dst, [](auto b) { return b == 0xcc; }));
+    fixture.context->shutdown_cache();
+  }
+
+  SECTION("a receiver can start an overlapping read before its reactor finishes prefetch (2A)")
+  {
+    arbitration_fixture fixture;
+    fixture.advise(0);
+    held_request prefetch;
+    fixture.prefetch(prefetch);
+    REQUIRE(prefetch.request->priority == cucascade::io::io_priority::low);
+
+    // The thread completing this unrelated read is the only one that can finish the prefetch.
+    // Its receiver must return after issuing an independent demand miss.
+    std::uint8_t trigger_byte{};
+    std::array<std::uint8_t, read_size> dst{};
+    std::array<cucascade::io::slice, 1> slices{cucascade::io::slice{0, read_size, dst.data()}};
+    started_sender<std::size_t> reentrant;
+    auto trigger = start_sender(
+      fixture.context->host_read_async_io(
+        fixture.datasource->get_io_object(), controlled_chunk_bytes, 1, &trigger_byte) |
+      stdexec::then([&](std::size_t bytes) {
+        reentrant = start_sender(fixture.datasource->host_read_ranges_async(slices));
+        return bytes;
+      }));
+    held_request demand;
+    read_cleanup cleanup{*fixture.context, {&prefetch, &demand}};
+    demand.request = fixture.context->backend().wait_take(2s);
+    demand.complete(0x1a);
+    REQUIRE(trigger.get(2s) == 1);
+    REQUIRE(reentrant.valid());
+    CHECK(fixture.datasource->demand_wait_ns() == 0);
+    demand.request = fixture.context->backend().wait_take(2s);
+    REQUIRE(demand.request != nullptr);
+    CHECK(demand.request->priority == cucascade::io::io_priority::high);
+    CHECK(demand.request->front().is_contiguous());
+    CHECK(demand.request->front().offset() == 0);
+    CHECK(demand.request->front().size() == read_size);
+    demand.complete(0x6d);
+    CHECK(reentrant.get(2s) == read_size);
+    CHECK(std::ranges::all_of(dst, [](auto b) { return b == 0x6d; }));
+
+    // Original prefetch completes independently and populates the cache for normal readers.
+    prefetch.complete(0x4a);
+    std::array<std::uint8_t, read_size> normal_dst{};
+    std::array<cucascade::io::slice, 1> normal_slices{
+      cucascade::io::slice{0, read_size, normal_dst.data()}};
+    CHECK(cucascade::io::sync_wait(fixture.datasource->host_read_ranges_async(normal_slices)) ==
+          read_size);
+    CHECK(fixture.context->backend().pending_count() == 0);
+    CHECK(std::ranges::all_of(normal_dst, [](auto b) { return b == 0x4a; }));
+  }
+
+  SECTION("datasource prefetch_async inline callback can release last datasource safely (D4-B-06)")
+  {
+    arbitration_fixture fixture;
+    fixture.datasource = fixture.open_version("controlled://inline-drop", "v1");
+    fixture.advise(0);
+    {
+      held_request warm;
+      fixture.prefetch(warm);
+      warm.complete(0x5a);
+    }
+
+    enum class callback_action { keep_stage, advance_to_reading, destroy_datasource };
+    auto const action = GENERATE(callback_action::keep_stage,
+                                 callback_action::advance_to_reading,
+                                 callback_action::destroy_datasource);
+    // Two reserves, one fragment vector, the slot and the completion precede prefetch_op.
+    // The default invocable also allocates its target, while Abseil inlines the slot capture.
+#ifdef CUCASCADE_USE_ABSEIL_INVOCABLE
+    constexpr std::size_t prefetch_op_attempt = 6;
+#else
+    constexpr std::size_t prefetch_op_attempt = 7;
+#endif
+    auto const fail_at   = GENERATE_COPY(std::size_t{0}, std::size_t{1}, prefetch_op_attempt);
+    bool const force_oom = fail_at != 0;
+
+    auto ds = fixture.open_version("controlled://inline-drop", "v1");
+    std::vector<cudf::io::text::byte_range_info> ranges{{0, static_cast<std::int64_t>(read_size)}};
+    if (force_oom) {
+      // With a cold chunk, prefetch must claim its buffer before allocating prefetch_op.
+      ranges.emplace_back(controlled_chunk_bytes, read_size);
+    }
+    ds->fadvise(ranges, 0);
+    REQUIRE(ds->prepare_prefetch(false) == prepare_result::prepared);
+
+    int calls = 0;
+    prefetch_result observed{};
+    // Keep argument construction outside the measured prefetch setup.
+    cucascade::exec::invocable<void(prefetch_result) noexcept> on_done =
+      [&](prefetch_result out) noexcept {
+        ++calls;
+        observed = out;
+        if (action == callback_action::advance_to_reading && ds) {
+          ds->update(cucascade::io::cache::scan_stage::queued);
+          ds->update(cucascade::io::cache::scan_stage::preparing);
+          ds->update(cucascade::io::cache::scan_stage::reading);
+        } else if (action == callback_action::destroy_datasource) {
+          // Destroy the last owner of datasource inside the inline callback (disposes stage).
+          ds.reset();
+        }
+      };
+
+    prefetch_refusal refusal = prefetch_refusal::issued;
+    std::size_t failed_seq{}, failed_size{};
+    {
+      scoped_allocation_counter alloc;
+      alloc.fail_from(fail_at);
+      refusal     = ds->prefetch_async(std::move(on_done));
+      failed_seq  = alloc.last_failed_seq();
+      failed_size = alloc.last_failed_size();
+    }
+    CHECK(failed_seq == fail_at);
+    CHECK(calls == 1);
+    if (action == callback_action::destroy_datasource) { CHECK(ds == nullptr); }
+    CHECK(fixture.context->backend().pending_count() == 0);
+    if (force_oom) {
+      CHECK_FALSE(observed.ok);
+      CHECK_FALSE(observed.covered);
+      if (fail_at == prefetch_op_attempt) {
+        // Only prefetch_op embeds the full request plus the connected operation at this point.
+        CHECK(failed_size > sizeof(cucascade::io::cache::prefetch_request));
+        auto const chunks = cucascade::io::cache::fs_cache_test_access::materialised_chunks(
+          *fixture.context->cache(),
+          fixture.datasource->get_io_object(),
+          0,
+          2 * controlled_chunk_bytes);
+        REQUIRE(chunks.size() == 2);
+        CHECK(chunks[0]->state.get_state() == cucascade::io::cache::chunk_state::cached);
+        CHECK(chunks[1]->state.get_state() == cucascade::io::cache::chunk_state::allocated);
+        if (action == callback_action::keep_stage) {
+          // The producer and the cold chunk must both be available for a retry.
+          held_request retry;
+          REQUIRE(ds->prefetch_async([](prefetch_result) noexcept {}) == prefetch_refusal::issued);
+          retry.request = fixture.context->backend().wait_take(2s);
+          REQUIRE(retry.request != nullptr);
+          CHECK(retry.request->front().offset() == controlled_chunk_bytes);
+          retry.complete(0x7b);
+          CHECK(chunks[1]->state.get_state() == cucascade::io::cache::chunk_state::cached);
+        }
+      }
+    } else {
+      CHECK(observed.ok);
+      CHECK(observed.covered);
+    }
+    auto const expected_refusal = (action == callback_action::keep_stage)
+                                    ? prefetch_refusal::other
+                                    : prefetch_refusal::consumer_ahead;
+    CHECK(refusal == expected_refusal);
+  }
+}
+
+TEST_CASE("composite cache read attributes backend failure, cancellation, and stop exactly once",
+          "[cache][arbitration][io_sender]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+  arbitration_fixture fixture;
+  fixture.datasource = fixture.open_version("controlled://attr-once", "v1");
+  auto const& obj    = fixture.datasource->get_io_object();
+
+  // Only an advised chunk can become resident. Leave the second chunk unadvised.
+  cucascade::test::advise(*fixture.datasource, controlled_chunk_bytes);
+  {
+    held_request fill;
+    fixture.prefetch(fill);
+    fill.complete(0x5AU);
+  }
+
+  auto* ledger = fixture.context->attribution_ledger().get();
+  REQUIRE(ledger != nullptr);
+  auto const before = ledger->snapshot();
+  std::vector<std::uint8_t> buf(2 * controlled_chunk_bytes, 0);
+  auto read = fixture.context->host_read_async(obj, 0, buf.size(), buf.data());
+
+  SECTION("the cached half is copied before the backend fails or cancels the other half")
+  {
+    auto op = start_sender(std::move(read));
+    held_request fill;
+    fill.request = fixture.context->backend().wait_take(5s);
+    REQUIRE(fill.request != nullptr);
+    REQUIRE(fill.request->slices.size() == 1);
+    CHECK(fill.request->front().offset() == controlled_chunk_bytes);
+    CHECK(fill.request->front().size() == controlled_chunk_bytes);
+    CHECK(fixture.context->backend().pending_count() == 0);
+    CHECK_FALSE(op.ready());
+    CHECK(std::ranges::all_of(std::span{buf}.first(controlled_chunk_bytes),
+                              [](auto byte) { return byte == 0x5a; }));
+
+    SECTION("real backend error")
+    {
+      fill.fail("controlled://attr-once", "v1", "v2");
+      CHECK_THROWS_AS(op.wait_get(5s), cucascade::io::object_changed_error);
+      auto const delta = ledger->snapshot() - before;
+      CHECK(delta.error_count == 1);
+      CHECK(delta.canceled_count == 0);
+    }
+    SECTION("backend cancellation")
+    {
+      fill.request->cancel_remaining(std::make_exception_ptr(std::system_error(
+        std::make_error_code(std::errc::operation_canceled), "backend canceled")));
+      fill.request.reset();
+      CHECK_THROWS_AS(op.wait_get(5s), std::system_error);
+      auto const delta = ledger->snapshot() - before;
+      CHECK(delta.error_count == 0);
+      CHECK(delta.canceled_count == 1);
+    }
+  }
+
+  SECTION("caller-initiated stop before start commits neither error_count nor canceled_count")
+  {
+    started_op<std::size_t> op(std::move(read), /*pre_stopped=*/true);
+    REQUIRE(op.wait_for(5s));
+    CHECK(op.outcome().is_stopped());
+    CHECK(fixture.context->backend().pending_count() == 0);
+    CHECK(std::ranges::all_of(buf, [](auto byte) { return byte == 0; }));
+
+    auto const delta = ledger->snapshot() - before;
+    CHECK(delta.error_count == 0);
+    CHECK(delta.canceled_count == 0);
+  }
 }

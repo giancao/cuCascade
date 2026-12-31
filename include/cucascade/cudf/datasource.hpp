@@ -43,7 +43,7 @@ using cudf_stream_type = ::cuda::stream_ref;
  * @brief Concrete @c cudf::io::datasource backed by a cucascade::io backend.
  *
  * The cudf bridge over the cudf-free io core: every read forwards to the
- * ioctx's cache-aware read APIs (which return @c exec::semi_future) and this
+ * ioctx's cache-aware read APIs (which return @c bytes_sender / @c done_sender) and this
  * layer converts to the @c std::future / @c datasource::buffer shapes cudf
  * expects.  Lives in the cucascade-cudf bundle — the io core has no cudf
  * dependency.
@@ -171,20 +171,29 @@ class datasource : public cudf::io::datasource {
   /// \p priority is the reactor queue tier (see @c io_priority); @c automatic
   /// resolves to high, as for every device read.
   ///
-  /// The future settles only once every range has stopped touching its
-  /// destination (failed and cancelled siblings included); on success the bytes
-  /// are in place without further synchronization of \p stream.  The caller
-  /// keeps every destination alive until then (see
-  /// @c ioctx::device_readv_async_io).
-  std::future<size_t> device_read_ranges_async(std::span<const slice> slices,
-                                               ::cuda::stream_ref stream,
-                                               io_priority priority = io_priority::automatic);
+  /// The returned @c bytes_sender is lazy: no I/O is submitted until
+  /// @c stdexec::start(op). Because the sender borrows this datasource's
+  /// internal @c cache_handle, this @c datasource must remain alive (with its
+  /// handle unchanged) until @c stdexec::start(op) returns. The sender settles
+  /// only once every range has stopped touching its destination (failed and
+  /// cancelled siblings included); on success the bytes are in place without
+  /// further synchronization of \p stream. The caller keeps every destination
+  /// and \p stream alive until completion (see @c ioctx::device_readv_async_io).
+  [[nodiscard]] bytes_sender device_read_ranges_async(
+    std::span<const slice> slices,
+    ::cuda::stream_ref stream,
+    io_priority priority = io_priority::automatic) noexcept;
 
   /// \brief Vectored host read.  \p priority as above; @c automatic resolves to
   /// high, since the caller (e.g. a native decoder) typically blocks on it.
   /// Pass @c io_priority::low explicitly for background/readahead reads.
-  std::future<size_t> host_read_ranges_async(std::span<const slice> slices,
-                                             io_priority priority = io_priority::automatic);
+  ///
+  /// The returned @c bytes_sender is lazy and borrows this datasource's
+  /// internal @c cache_handle: keep this @c datasource alive until
+  /// @c stdexec::start(op) returns and keep every destination alive until
+  /// completion.
+  [[nodiscard]] bytes_sender host_read_ranges_async(
+    std::span<const slice> slices, io_priority priority = io_priority::automatic) noexcept;
 
   // ---- Advisory IO ---------------------------------------------------------
 

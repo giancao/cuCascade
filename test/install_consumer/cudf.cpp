@@ -17,8 +17,30 @@
 
 #include <cucascade/cudf/builtin_converters.hpp>
 #include <cucascade/cudf/datasource.hpp>
+#include <cucascade/io/io_sender.hpp>
+
+#include <stdexec/execution.hpp>
+
+#include <cstddef>
+#include <future>
+#include <memory>
+#include <type_traits>
 
 using cucascade::representation_converter_registry;
+
+static_assert(stdexec::sender<cucascade::io::bytes_sender>);
+static_assert(
+  std::is_same_v<decltype(std::declval<cucascade::io::datasource&>().host_read_ranges_async(
+                   std::declval<std::span<cucascade::io::slice const>>())),
+                 cucascade::io::bytes_sender>);
+static_assert(
+  std::is_same_v<decltype(std::declval<cucascade::io::datasource&>().device_read_ranges_async(
+                   std::declval<std::span<cucascade::io::slice const>>(),
+                   std::declval<::cuda::stream_ref>())),
+                 cucascade::io::bytes_sender>);
+static_assert(std::is_same_v<decltype(std::declval<cucascade::io::datasource&>().host_read_async(
+                               std::size_t{0}, std::size_t{0})),
+                             std::future<std::unique_ptr<cudf::io::datasource::buffer>>>);
 
 int main()
 {
@@ -26,5 +48,8 @@ int main()
   // installed library.
   void (*volatile register_converters)(representation_converter_registry&) =
     &cucascade::register_builtin_converters;
-  return register_converters == nullptr ? 1 : 0;
+  if (register_converters == nullptr) { return 1; }
+  return cucascade::io::sync_wait(cucascade::io::detail::make_value_sender<std::size_t>(7)) == 7
+           ? 0
+           : 2;
 }

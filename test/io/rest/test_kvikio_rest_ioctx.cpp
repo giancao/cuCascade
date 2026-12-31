@@ -21,6 +21,8 @@
 #include "utils/child_test_runner.hpp"
 #include "utils/cuda_test_utils.hpp"
 #include "utils/hardware_requirements.hpp"
+#include "utils/kvikio_allocation_checks.hpp"
+#include "utils/sender_test_helpers.hpp"
 #include "utils/test_memory_resources.hpp"
 
 #include <cucascade/cuda/stream.hpp>
@@ -269,7 +271,8 @@ TEST_CASE("kvikio_rest_ioctx host-only reads, open hints, warmup, and lifecycle 
     slice{4096, h2.size(), h2.data()},
     slice{100000, h3.size(), h3.data()},
   };
-  REQUIRE(ctx->host_readv_async_io(*obj, slices, io_priority::high).get() == h2.size() + h3.size());
+  REQUIRE(cucascade::io::sync_wait(ctx->host_readv_async_io(*obj, slices, io_priority::high)) ==
+          h2.size() + h3.size());
   CHECK(holds_bytes(h2.data(), 4096, h2.size()));
   CHECK(holds_bytes(h3.data(), 100000, h3.size()));
 
@@ -280,8 +283,8 @@ TEST_CASE("kvikio_rest_ioctx host-only reads, open hints, warmup, and lifecycle 
   // Device read on a 0-GPU host-only context fails with ENOTSUP.
   std::uint8_t dummy = 0;
   try {
-    std::ignore =
-      ctx->device_read_async(*obj, 0, 64, &dummy, ::cuda::stream_ref{cudaStream_t{nullptr}}).get();
+    std::ignore = cucascade::io::sync_wait(
+      ctx->device_read_async(*obj, 0, 64, &dummy, ::cuda::stream_ref{cudaStream_t{nullptr}}));
     FAIL("expected ENOTSUP on device read for host-only kvikio_rest_ioctx");
   } catch (std::system_error const& e) {
     CHECK(e.code() == std::errc::not_supported);
@@ -317,9 +320,11 @@ TEST_CASE("kvikio_rest_ioctx host-only reads, open hints, warmup, and lifecycle 
   ctx2->start();
   auto obj2 = ctx2->open_io_object("s3://bucket/file.parquet", obj_bytes);
   CHECK_THROWS_AS(ctx->host_read_io(*obj2, 0, 0, h1.data()), std::invalid_argument);
-  CHECK_THROWS_AS(std::move(ctx->mixed_readv_async_io(*obj2, {})).get(), std::invalid_argument);
+  CHECK_THROWS_AS(cucascade::io::sync_wait(ctx->mixed_readv_async_io(*obj2, {})),
+                  std::invalid_argument);
   CHECK_THROWS_AS(ctx2->host_read_io(*obj, 0, 0, h1.data()), std::invalid_argument);
-  CHECK_THROWS_AS(std::move(ctx2->mixed_readv_async_io(*obj, {})).get(), std::invalid_argument);
+  CHECK_THROWS_AS(cucascade::io::sync_wait(ctx2->mixed_readv_async_io(*obj, {})),
+                  std::invalid_argument);
   ctx2->shutdown();
 }
 
@@ -442,22 +447,33 @@ TEST_CASE("kvikio callbacks can request shutdown without waiting on themselves",
   std::uint8_t byte{};
   std::vector<cucascade::io::prepared_io_slice> slices;
   bool succeeded = true;
-  // After the final callback even the error result must be ready without allocating.
-  auto submit = [&](std::size_t offset) {
+  // After the final callback even the error/value result must be delivered without allocating
+  // (keep `alloc` alive through `sync_wait` consumption, CE-4).
+  auto submit = [&](std::size_t offset, cucascade::test::scoped_allocation_counter& alloc) {
     auto& slice =
       slices.emplace_back(cucascade::io::range{offset, 1}, cucascade::io::host_buffer{&byte});
-    cucascade::test::scoped_allocation_counter alloc;
     slice.on_complete =
       std::make_shared<cucascade::io::prepared_io_completion>([&](auto, bool ok) noexcept {
         ++calls;
         succeeded = ok;
         ctx->shutdown();
-        alloc.fail_at(alloc.count() + 1);
+        alloc.fail_from(alloc.count() + 1);
       });
     return ctx->mixed_readv_async_io(*obj, std::move(slices));
   };
   auto const canceled = ctx->attribution_snapshot().canceled_count;
-  CHECK_THROWS_AS(submit(0).get(), std::system_error);
+  {
+    cucascade::test::scoped_allocation_counter alloc;
+    auto sender = submit(0, alloc);
+    bool threw  = false;
+    try {
+      std::ignore = cucascade::io::sync_wait(std::move(sender));
+    } catch (std::system_error const&) {
+      threw = true;
+    }
+    alloc.fail_from(0);
+    CHECK(threw);
+  }
   CHECK(ctx->attribution_snapshot().canceled_count == canceled + 1);
   CHECK(calls == 2);
   CHECK_FALSE(succeeded);
@@ -465,7 +481,13 @@ TEST_CASE("kvikio callbacks can request shutdown without waiting on themselves",
   ctx = start();
   obj = ctx->open_io_object("s3://bucket/key", 8192);
   slices.clear();
-  CHECK(submit(8192).get() == 0);
+  {
+    cucascade::test::scoped_allocation_counter alloc;
+    auto sender     = submit(8192, alloc);
+    auto const read = cucascade::io::sync_wait(std::move(sender));
+    alloc.fail_from(0);
+    CHECK(read == 0);
+  }
   CHECK(calls == 3);
   CHECK_FALSE(succeeded);
   ctx->shutdown();
@@ -717,10 +739,9 @@ TEST_CASE("kvikio_rest_ioctx GPU staging lifecycle, fs_cache, contention warning
     // Single contiguous pure-device read larger than 1 staging block expands into multiple
     // physical GET segments in staging_wait, exercising staging reuse & staging_waits.
     auto const before_attr = ctx->attribution_snapshot();
-    REQUIRE(ctx
-              ->device_read_async_io(
-                *obj, 0, obj_bytes, static_cast<std::uint8_t*>(d_buf), ::cuda::stream_ref{stream})
-              .get() == obj_bytes);
+    REQUIRE(cucascade::io::sync_wait(ctx->device_read_async_io(
+              *obj, 0, obj_bytes, static_cast<std::uint8_t*>(d_buf), ::cuda::stream_ref{stream})) ==
+            obj_bytes);
     REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
 
     std::vector<std::uint8_t> host_verify(obj_bytes, 0);
@@ -750,7 +771,8 @@ TEST_CASE("kvikio_rest_ioctx GPU staging lifecycle, fs_cache, contention warning
                       cucascade::io::host_buffer{host_verify.data()},
                       cucascade::io::device_buffer{
                         static_cast<std::uint8_t*>(d_buf), ::cuda::stream_ref{stream}, 0});
-    CHECK_THROWS_AS(ctx->mixed_readv_async_io(*obj, std::move(dual)).get(), std::invalid_argument);
+    CHECK_THROWS_AS(cucascade::io::sync_wait(ctx->mixed_readv_async_io(*obj, std::move(dual))),
+                    std::invalid_argument);
     CHECK(ctx->stats().h2d_copies == st.h2d_copies);
     REQUIRE(cudaMemcpy(host_verify.data(), d_buf, block_bytes, cudaMemcpyDeviceToHost) ==
             cudaSuccess);
@@ -762,8 +784,8 @@ TEST_CASE("kvikio_rest_ioctx GPU staging lifecycle, fs_cache, contention warning
       slice{0, block_bytes / 2, static_cast<std::uint8_t*>(d_buf)},
       slice{block_bytes, block_bytes / 2, static_cast<std::uint8_t*>(d_buf) + block_bytes / 2},
     };
-    REQUIRE(ctx->device_readv_async_io(*obj, dev_slices, ::cuda::stream_ref{stream}).get() ==
-            block_bytes);
+    REQUIRE(cucascade::io::sync_wait(ctx->device_readv_async_io(
+              *obj, dev_slices, ::cuda::stream_ref{stream})) == block_bytes);
     REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
     REQUIRE(cudaMemcpy(host_verify.data(), d_buf, block_bytes, cudaMemcpyDeviceToHost) ==
             cudaSuccess);
@@ -890,14 +912,14 @@ TEST_CASE("kvikio_rest_ioctx GPU staging lifecycle, fs_cache, contention warning
     gate.arm();
     REQUIRE(gate.wait_entered(5s));
     gate.release_after(5s);
-    auto hit = ctx->device_read_async(
-      *obj2, 0, block_bytes, static_cast<std::uint8_t*>(d_cache), ::cuda::stream_ref{stream});
+    auto hit = cucascade::test::start_sender(ctx->device_read_async(
+      *obj2, 0, block_bytes, static_cast<std::uint8_t*>(d_cache), ::cuda::stream_ref{stream}));
     std::weak_ptr<cucascade::io::ioctx> active{ctx};
     CHECK(ctx.use_count() > 1);
     ctx.reset();
     CHECK_FALSE(active.expired());
     gate.release();
-    REQUIRE(std::move(hit).get() == block_bytes);
+    REQUIRE(hit.wait_get(10s) == block_bytes);
     REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
     CHECK(server.get_count() == gets_after_fill);
     auto deadline = std::chrono::steady_clock::now() + 5s;
@@ -973,7 +995,7 @@ TEST_CASE("KvikIO HTTP holds ready targets until the sibling GET settles", "[kvi
     piece.on_complete = std::make_shared<cucascade::io::prepared_io_completion>(
       [&](auto, bool success) noexcept { ++(success ? valid : failed); });
   }
-  auto future = ctx->mixed_readv_async_io(*obj, std::move(slices));
+  auto op = cucascade::test::start_sender(ctx->mixed_readv_async_io(*obj, std::move(slices)));
   cucascade::test::response_release_guard release{control};
   // Even a timeout must drain the job before the borrowed stack buffers and counters die.
   auto const held_second           = control->wait_for_holds(1, 5s);
@@ -985,7 +1007,7 @@ TEST_CASE("KvikIO HTTP holds ready targets until the sibling GET settles", "[kvi
   REQUIRE(bytes_before_shutdown == 4096);
   CHECK(early_valid == 0);
   CHECK(early_failed == 0);
-  CHECK_THROWS_AS(std::move(future).get(), std::system_error);
+  CHECK_THROWS_AS(op.wait_get(10s), std::system_error);
   CHECK(valid.load() == 1);
   CHECK(failed.load() == 1);
 }
@@ -1040,4 +1062,49 @@ TEST_CASE("kvikio REST shutdown cancels a stalled cache fill before draining", "
   CHECK_THROWS_AS(fill.get(), std::system_error);
   CHECK(ctx->attribution_snapshot().canceled_count == 1);
   CHECK((ctx->attribution_snapshot() - before).scan_backend_bytes() == 0);
+}
+
+TEST_CASE("kvikio_rest_ioctx B-19 sustained OOM on constructed, closed, and normal reads (CE-1)",
+          "[kvikio][rest][io]")
+{
+  if (cucascade::test::run_in_child("CUCASCADE_KVIKIO_REST_B19_CHILD", 25s)) { return; }
+  loopback_range_server server{make_payload(8192)};
+  cucascade::memory::lifetime_domain domain;
+  auto const os = make_os_config(server.endpoint());
+
+  SECTION("a constructed context rejects foreign objects before checking lifecycle")
+  {
+    auto other_ctx = kvikio_rest_ioctx::create(1, make_fast_rest_config(), os, nullptr, &domain);
+    other_ctx->start();
+    auto foreign_obj = other_ctx->open_io_object("s3://bucket/key", 8192);
+
+    auto ctx = kvikio_rest_ioctx::create(1, make_fast_rest_config(), os, nullptr, &domain);
+    CHECK_THROWS_AS(ctx->open_io_object("s3://bucket/key", 8192), std::logic_error);
+
+    // A constructed context cannot open an object of its own.
+    cucascade::test::check_rejected_read(*ctx, *foreign_obj, false);
+    ctx->start();
+    auto obj = ctx->open_io_object("s3://bucket/key", 8192);
+    ctx->shutdown();
+    other_ctx->shutdown();
+    cucascade::test::check_rejected_read(*ctx, *obj, true);
+    cucascade::test::check_closed_read_accounting(*ctx, *obj);
+    foreign_obj.reset();
+    other_ctx.reset();
+    obj.reset();
+    ctx.reset();
+    domain.drain_and_stop();
+  }
+
+  SECTION("staged fail_from(k) on normal REST read across call and start")
+  {
+    auto ctx = kvikio_rest_ioctx::create(1, make_fast_rest_config(), os, nullptr, &domain);
+    ctx->start();
+    auto obj = ctx->open_io_object("s3://bucket/key", 8192);
+
+    cucascade::test::check_kvikio_read_allocations(*ctx, *obj, byte_at(0));
+    ctx->shutdown();
+    ctx.reset();
+    domain.drain_and_stop();
+  }
 }

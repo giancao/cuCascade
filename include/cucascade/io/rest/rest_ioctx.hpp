@@ -195,13 +195,12 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
                             std::size_t size,
                             std::uint8_t const* src) override;
 
-  exec::semi_future<std::size_t> mixed_writev_async_io(
-    io_object const& obj, std::vector<prepared_io_slice>&& slices) noexcept override;
+  bytes_sender mixed_writev_async_io(io_object const& obj,
+                                     std::vector<prepared_io_slice>&& slices) noexcept override;
 
   void flush_io(io_object const& obj) override;
 
-  exec::semi_future<void> flush_async_io(io_object const& obj,
-                                         io_priority priority) noexcept override;
+  done_sender flush_async_io(io_object const& obj, io_priority priority) noexcept override;
 
  protected:
   /// This pool's placement (plan and NIC), computed at construction and shared with its

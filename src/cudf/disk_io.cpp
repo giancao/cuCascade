@@ -17,7 +17,6 @@
 
 #include "disk_io.hpp"
 
-#include <cucascade/exec/semi_future.hpp>
 #include <cucascade/io/io_context.hpp>
 
 #include <cstddef>
@@ -30,42 +29,6 @@
 namespace cucascade {
 namespace detail {
 namespace {
-
-/**
- * @brief Holds a request's future and waits for it if the holder is destroyed unconsumed.
- *
- * The helpers below build every slice before submitting and consume the future right after, so
- * nothing is expected to throw in between; this guard keeps "the request has drained before its
- * buffers can be released" true even if that ever changes.
- */
-class await_on_unwind {
- public:
-  explicit await_on_unwind(exec::semi_future<std::size_t>&& future) noexcept
-    : _future(std::move(future))
-  {
-  }
-
-  ~await_on_unwind()
-  {
-    if (!_future.valid()) { return; }
-    try {
-      _future.wait();
-    } catch (...) {
-      // Already unwinding from another error; the request's own failure would only mask it.
-    }
-  }
-
-  await_on_unwind(await_on_unwind const&)            = delete;
-  await_on_unwind& operator=(await_on_unwind const&) = delete;
-  await_on_unwind(await_on_unwind&&)                 = delete;
-  await_on_unwind& operator=(await_on_unwind&&)      = delete;
-
-  /// Wait for the request and return its byte count (rethrows its error).
-  [[nodiscard]] std::size_t get() { return std::move(_future).get(); }
-
- private:
-  exec::semi_future<std::size_t> _future;
-};
 
 template <typename Slice>
 [[nodiscard]] std::size_t total_bytes(std::span<Slice const> slices) noexcept
@@ -113,8 +76,8 @@ void write_disk_file_device(io::ioctx& ctx,
   if (slices.empty()) { return; }
   auto const expected = total_bytes(slices);
   auto const object   = ctx.open_io_object_for_write(path, batch_file_open_options(file_size));
-  await_on_unwind request{ctx.device_writev_async(*object, slices, stream)};
-  check_transferred(request.get(), expected, "write", path);
+  auto const written  = io::sync_wait(ctx.device_writev_async(*object, slices, stream));
+  check_transferred(written, expected, "write", path);
 }
 
 void write_disk_file_host(io::ioctx& ctx,
@@ -128,8 +91,8 @@ void write_disk_file_host(io::ioctx& ctx,
   if (slices.empty()) { return; }
   auto const expected = total_bytes(slices);
   auto const object   = ctx.open_io_object_for_write(path, batch_file_open_options(file_size));
-  await_on_unwind request{ctx.host_writev_async(*object, slices)};
-  check_transferred(request.get(), expected, "write", path);
+  auto const written  = io::sync_wait(ctx.host_writev_async(*object, slices));
+  check_transferred(written, expected, "write", path);
 }
 
 void read_disk_file_device(io::ioctx& ctx,
@@ -146,17 +109,17 @@ void read_disk_file_device(io::ioctx& ctx,
   auto const object   = ctx.open_io_object(path);
   // The cache-unaware primitive: spill files are read once and must never enter (or be served
   // from) a prefetching cache the context may share with a scan.
-  await_on_unwind request{ctx.device_readv_async_io(*object, slices, stream)};
-  check_transferred(request.get(), expected, "read", path);
+  auto const bytes_read = io::sync_wait(ctx.device_readv_async_io(*object, slices, stream));
+  check_transferred(bytes_read, expected, "read", path);
 }
 
 void read_disk_file_host(io::ioctx& ctx, std::string const& path, std::span<io::slice const> slices)
 {
   if (slices.empty()) { return; }
-  auto const expected = total_bytes(slices);
-  auto const object   = ctx.open_io_object(path);
-  await_on_unwind request{ctx.host_readv_async_io(*object, slices)};
-  check_transferred(request.get(), expected, "read", path);
+  auto const expected   = total_bytes(slices);
+  auto const object     = ctx.open_io_object(path);
+  auto const bytes_read = io::sync_wait(ctx.host_readv_async_io(*object, slices));
+  check_transferred(bytes_read, expected, "read", path);
 }
 
 }  // namespace detail

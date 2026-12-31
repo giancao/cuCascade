@@ -22,6 +22,7 @@
 #include <cucascade/error.hpp>
 #include <cucascade/exec/semi_future.hpp>
 #include <cucascade/io/io_attribution.hpp>
+#include <cucascade/io/io_sender.hpp>
 #include <cucascade/io/types.hpp>
 
 #include <rmm/cuda_device.hpp>
@@ -81,7 +82,9 @@ class grouped_coordinator final {
   using error_type = std::variant<std::exception_ptr, cudaError_t, std::error_code>;
 
   grouped_coordinator(std::size_t bytes_requested, std::size_t initial_tasks)
-    : _bytes_requested(bytes_requested), _tasks_remaining(initial_tasks)
+    : _bytes_requested(bytes_requested),
+      _tasks_remaining(initial_tasks),
+      _stop_state(initial_tasks == 0 ? stop_state::finished : stop_state::active)
   {
   }
 
@@ -93,7 +96,38 @@ class grouped_coordinator final {
     return _continue.load(std::memory_order_acquire);
   }
 
-  [[nodiscard]] bool has_error() const noexcept { return !should_continue(); }
+  /// Request cooperative cancellation of further dispatch without consuming any task credits or
+  /// locking. Already-submitted physical operations still drain before settlement.
+  void request_stop() noexcept
+  {
+    auto expected = stop_state::active;
+    if (_stop_state.compare_exchange_strong(
+          expected, stop_state::requested, std::memory_order_acq_rel)) {
+      _continue.store(false, std::memory_order_release);
+    }
+  }
+
+  [[nodiscard]] bool stop_requested() const noexcept
+  {
+    return _stop_state.load(std::memory_order_acquire) == stop_state::requested;
+  }
+
+  [[nodiscard]] bool has_error() const noexcept
+  {
+    return _error_rank.load(std::memory_order_acquire) >= k_rank_error;
+  }
+
+  [[nodiscard]] bool settled_as_stopped() const noexcept
+  {
+    return _settled_stopped.load(std::memory_order_acquire);
+  }
+
+  /// When true, the outer composite caller (e.g. fs_cache mixed read) merges errors and commits
+  /// final failure attribution once; this coordinator still commits its own success bytes.
+  void set_external_failure_attribution(bool external) noexcept
+  {
+    _external_failure_attribution = external;
+  }
 
   [[nodiscard]] std::size_t bytes_requested() const noexcept { return _bytes_requested; }
 
@@ -129,31 +163,79 @@ class grouped_coordinator final {
 
   void on_complete() noexcept { settle_one(); }
 
-  /// The request resolves with the first error reported -- unless a later one is a fatal CUDA
-  /// failure (see detail::fatal_io_status), which replaces an ordinary first error: it is the one a
-  /// caller must not miss.
+  /// Settle one credit as cooperatively stopped (no heap allocation). A later real or fatal error
+  /// from an in-flight sibling still takes precedence.
+  void report_stopped() noexcept
+  {
+    _continue.store(false, std::memory_order_release);
+    if (_error_rank.load(std::memory_order_acquire) < k_rank_cancel) {
+      std::lock_guard lock(_state_mutex);
+      if (_error_rank.load(std::memory_order_relaxed) < k_rank_cancel) {
+        _error_rank.store(k_rank_cancel, std::memory_order_release);
+        _stopped_outcome = true;
+      }
+    }
+    settle_one();
+  }
+
+  /// Settle an unsubmitted coordinator immediately with @p error (covers both before and after
+  /// get_future() / callback installation without double attribution or broken_promise allocation).
+  void abandon_with_error(std::exception_ptr error) noexcept
+  {
+    bool fulfill_promise = false;
+    {
+      std::lock_guard lock(_state_mutex);
+      if (_fulfilled) { return; }
+      _fulfilled = true;
+      _continue.store(false, std::memory_order_release);
+      _tasks_remaining.store(0, std::memory_order_release);
+      fulfill_promise = _future_taken;
+    }
+
+    auto err = error ? std::move(error) : detail::fallback_bad_alloc_ptr();
+    if (!_external_failure_attribution) { _attribution.commit_failure(err); }
+    if (fulfill_promise) { _promise.set_exception(std::move(err)); }
+  }
+
+  /// Silently settle an unsubmitted coordinator on pre-start cancellation (zero heap allocation,
+  /// zero attribution).
+  void abandon_silent() noexcept
+  {
+    bool fulfill_promise = false;
+    {
+      std::lock_guard lock(_state_mutex);
+      if (_fulfilled) { return; }
+      _fulfilled = true;
+      _continue.store(false, std::memory_order_release);
+      _tasks_remaining.store(0, std::memory_order_release);
+      fulfill_promise = _future_taken;
+    }
+    if (fulfill_promise) { _promise.set_value(0); }
+  }
+
+  /// The request resolves with the highest-priority outcome reported across all credits:
+  /// fatal CUDA > ordinary real error > cancellation/stop > success.
   void report_error(error_type const& error,
                     std::source_location loc = std::source_location::current()) noexcept
   {
-    bool expected    = true;
-    bool const first = _continue.compare_exchange_strong(
-      expected, false, std::memory_order_acq_rel, std::memory_order_acquire);
-    bool const terminal = is_terminal(error);
-    if (first || terminal) {
+    _continue.store(false, std::memory_order_release);
+    auto const rank        = classify_error_rank(error);
+    bool const is_stop_ctx = (rank == k_rank_cancel) && stop_requested();
+
+    if (rank > _error_rank.load(std::memory_order_acquire)) {
       std::exception_ptr converted;
-      try {
-        converted = to_exception_ptr(error, loc);
-        if (converted == nullptr) {
-          converted = std::make_exception_ptr(std::runtime_error("unknown I/O error"));
-        }
-      } catch (...) {
-        converted = std::current_exception();
-      }
+      if (!is_stop_ctx) { converted = to_exception_ptr(error, loc); }
 
       std::lock_guard lock(_state_mutex);
-      if (_first_exception == nullptr || (terminal && !_first_terminal)) {
-        _first_exception = std::move(converted);
-        _first_terminal  = terminal;
+      if (rank > _error_rank.load(std::memory_order_relaxed)) {
+        if (is_stop_ctx) {
+          _first_exception = nullptr;
+          _stopped_outcome = true;
+        } else {
+          _first_exception = std::move(converted);
+          _stopped_outcome = false;
+        }
+        _error_rank.store(rank, std::memory_order_release);
       }
     }
     settle_one();
@@ -172,47 +254,69 @@ class grouped_coordinator final {
   }
 
  private:
-  /// Whether a CUDA failure takes precedence over ordinary request errors.
-  [[nodiscard]] static bool is_terminal(error_type const& error) noexcept
+  enum class stop_state : std::uint8_t { active, requested, finished };
+
+  static constexpr std::uint8_t k_rank_none   = 0;
+  static constexpr std::uint8_t k_rank_cancel = 1;
+  static constexpr std::uint8_t k_rank_error  = 2;
+  static constexpr std::uint8_t k_rank_fatal  = 3;
+
+  [[nodiscard]] static std::uint8_t classify_error_rank(error_type const& error) noexcept
   {
     if (auto const* status = std::get_if<cudaError_t>(&error)) {
-      return detail::fatal_io_status(*status);
+      return detail::fatal_io_status(*status) ? k_rank_fatal : k_rank_error;
+    }
+    if (auto const* ec = std::get_if<std::error_code>(&error)) {
+      return (*ec == std::errc::operation_canceled) ? k_rank_cancel : k_rank_error;
     }
     if (auto const* thrown = std::get_if<std::exception_ptr>(&error); thrown && *thrown) {
       try {
         std::rethrow_exception(*thrown);
       } catch (cuda_status_error const& e) {
-        return detail::fatal_io_status(e.error_code());
+        return detail::fatal_io_status(e.error_code()) ? k_rank_fatal : k_rank_error;
+      } catch (std::system_error const& e) {
+        return (e.code() == std::errc::operation_canceled) ? k_rank_cancel : k_rank_error;
       } catch (...) {
+        return k_rank_error;
       }
     }
-    return false;
+    return k_rank_error;
   }
 
   [[nodiscard]] static std::exception_ptr to_exception_ptr(error_type const& error,
-                                                           std::source_location loc)
+                                                           std::source_location loc) noexcept
   {
     if (std::holds_alternative<std::exception_ptr>(error)) {
-      return std::get<std::exception_ptr>(error);
+      auto ep = std::get<std::exception_ptr>(error);
+      return ep ? std::move(ep) : detail::fallback_bad_alloc_ptr();
     }
     if (std::holds_alternative<cudaError_t>(error)) {
-      // Typed, so the status survives: a caller tells a fatal (sticky) error apart by it.
       auto const value = std::get<cudaError_t>(error);
-      return std::make_exception_ptr(
-        cuda_status_error(value,
-                          "CUDA error: " + std::string(cudaGetErrorString(value)) + " at " +
-                            loc.file_name() + ":" + std::to_string(loc.line())));
+      return detail::make_cuda_status_error_ptr(value, [value, loc] {
+        return "CUDA error: " + std::string(cudaGetErrorString(value)) + " at " + loc.file_name() +
+               ":" + std::to_string(loc.line());
+      });
     }
 
     auto const value = std::get<std::error_code>(error);
-    return std::make_exception_ptr(std::system_error(
-      value, "System error at " + std::string(loc.file_name()) + ":" + std::to_string(loc.line())));
+    return detail::make_error_ptr_from([value, loc] {
+      return std::system_error(
+        value,
+        "System error at " + std::string(loc.file_name()) + ":" + std::to_string(loc.line()));
+    });
   }
 
   void settle_one() noexcept
   {
     auto current = _tasks_remaining.load(std::memory_order_acquire);
     while (current != 0) {
+      if (current == 1) {
+        // Only the owner of the last credit can still expand it. Close the stop window
+        // before publishing zero, even if get_future() has not been called yet.
+        auto expected = stop_state::active;
+        _stop_state.compare_exchange_strong(
+          expected, stop_state::finished, std::memory_order_acq_rel);
+      }
       if (_tasks_remaining.compare_exchange_weak(
             current, current - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
         if (current == 1) resolve_if_ready();
@@ -225,17 +329,32 @@ class grouped_coordinator final {
   void resolve_if_ready() noexcept
   {
     std::exception_ptr error;
+    bool stopped  = false;
+    bool canceled = false;
     {
       std::lock_guard lock(_state_mutex);
       if (_tasks_remaining.load(std::memory_order_acquire) != 0 || !_future_taken || _fulfilled) {
         return;
       }
-      _fulfilled = true;
-      error      = _first_exception;
+      _fulfilled      = true;
+      auto const rank = _error_rank.load(std::memory_order_acquire);
+      if ((rank <= k_rank_cancel && stop_requested()) ||
+          (rank == k_rank_cancel && _stopped_outcome)) {
+        stopped = true;
+      } else if (rank != k_rank_none) {
+        canceled = rank == k_rank_cancel;
+        error    = _first_exception ? _first_exception : detail::fallback_bad_alloc_ptr();
+      }
     }
 
-    if (error != nullptr) {
-      _attribution.commit_failure(error);
+    if (stopped) {
+      _settled_stopped.store(true, std::memory_order_release);
+      // Deliver zero-alloc value sentinel; lazy_semi_future_source checks settled_as_stopped()
+      // and completes its waiter with set_stopped(). Pure caller stop records neither success nor
+      // shutdown failure attribution.
+      _promise.set_value(0);
+    } else if (error != nullptr) {
+      if (!_external_failure_attribution) { _attribution.commit_failure_category(canceled); }
       _promise.set_exception(std::move(error));
     } else {
       _attribution.commit_success();
@@ -246,13 +365,16 @@ class grouped_coordinator final {
   std::size_t const _bytes_requested;
   std::atomic<std::size_t> _tasks_remaining;
   std::atomic<bool> _continue{true};
+  std::atomic<stop_state> _stop_state;
+  std::atomic<std::uint8_t> _error_rank{k_rank_none};
+  std::atomic<bool> _settled_stopped{false};
 
   mutable std::mutex _state_mutex;
   std::exception_ptr _first_exception;
-  /// Whether @c _first_exception is a terminal CUDA failure (see report_error).
-  bool _first_terminal{false};
+  bool _stopped_outcome{false};
   bool _future_taken{false};
   bool _fulfilled{false};
+  bool _external_failure_attribution{false};
   exec::promise<std::size_t> _promise;
   io_attribution_commit _attribution;
 };
@@ -358,29 +480,55 @@ struct device_cpy_request {
   device_buffer d_buffer;
   int device_id{-1};
 
-  /**
-   * @brief Copy the logical request window out of physical I/O buffers.
-   *
-   * @p host_buf represents all bytes in @p io_rng in order. Aligned physical
-   * over-read is skipped, fragmented sources are batched, and the optional
-   * event is recorded after the final copy on the destination stream.
-   */
-  [[nodiscard]] cudaError_t copy_async(range io_rng,
-                                       std::span<iovec const> host_buf,
-                                       cudaEvent_t event = nullptr) const noexcept
+  struct submit_result {
+    cudaError_t status{cudaSuccess};
+    std::exception_ptr host_error{};
+    bool attempted{false};
+  };
+
+  /// Detailed H2D submission preserving pre-enqueue host exceptions (e.g. bad_alloc from
+  /// device_copy_batch::reserve) and recording whether any CUDA copy submission was attempted.
+  [[nodiscard]] submit_result copy_async_detailed(range io_rng,
+                                                  std::span<iovec const> host_buf,
+                                                  cudaEvent_t event = nullptr) const noexcept
   {
+    submit_result out{};
+    int prev_device  = -1;
+    bool switched    = false;
+    auto restore_dev = [&]() noexcept {
+      if (switched) { std::ignore = cudaSetDevice(prev_device); }
+    };
     try {
-      if (d_buffer.data == nullptr) return cudaErrorInvalidValue;
+      if (d_buffer.data == nullptr) {
+        out.status = cudaErrorInvalidValue;
+        return out;
+      }
 
       auto const copy_rng = intersect(req_rng, io_rng);
-      if (copy_rng.empty()) return req_rng.empty() ? cudaSuccess : cudaErrorInvalidValue;
+      if (copy_rng.empty()) {
+        out.status = req_rng.empty() ? cudaSuccess : cudaErrorInvalidValue;
+        return out;
+      }
 
       int target_device = device_id >= 0 ? device_id : d_buffer.device_id;
       if (target_device < 0) {
         auto const status = cudaGetDevice(&target_device);
-        if (status != cudaSuccess) return status;
+        if (status != cudaSuccess) {
+          out.status = status;
+          return out;
+        }
       }
-      rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{target_device}};
+      if (auto const st = cudaGetDevice(&prev_device); st != cudaSuccess) {
+        out.status = st;
+        return out;
+      }
+      if (prev_device != target_device) {
+        if (auto const st = cudaSetDevice(target_device); st != cudaSuccess) {
+          out.status = st;
+          return out;
+        }
+        switched = true;
+      }
 
       std::size_t skip      = copy_rng.offset - io_rng.offset;
       std::size_t copied    = 0;
@@ -406,40 +554,80 @@ struct device_cpy_request {
         if (remaining == 0) break;
       }
 
-      if (remaining != 0) return cudaErrorInvalidValue;
+      if (remaining != 0) {
+        restore_dev();
+        out.status = cudaErrorInvalidValue;
+        return out;
+      }
+      out.attempted          = true;
       auto const copy_status = batch.enqueue(d_buffer.stream);
-      if (copy_status != cudaSuccess) return copy_status;
-      return event == nullptr ? cudaSuccess : cudaEventRecord(event, d_buffer.stream.get());
+      if (copy_status != cudaSuccess) {
+        restore_dev();
+        out.status = copy_status;
+        return out;
+      }
+      out.status = event == nullptr ? cudaSuccess : cudaEventRecord(event, d_buffer.stream.get());
+      restore_dev();
+      return out;
     } catch (...) {
-      return cudaErrorUnknown;
+      restore_dev();
+      out.host_error = std::current_exception();
+      if (!out.host_error) { out.host_error = detail::fallback_bad_alloc_ptr(); }
+      return out;
     }
   }
 
   /**
-   * @brief Copy the device source bytes of @p io_rng into host staging (writes).
+   * @brief Copy the logical request window out of physical I/O buffers.
    *
-   * The mirror of @ref copy_async: @p io_rng must lie inside @c req_rng, and
-   * @p host_buf receives its bytes in order.  The copies are enqueued on
-   * @c d_buffer.stream, so they read the source after all work queued there
-   * before this call; the optional @p event is recorded after the last copy.
+   * @p host_buf represents all bytes in @p io_rng in order. Aligned physical
+   * over-read is skipped, fragmented sources are batched, and the optional
+   * event is recorded after the final copy on the destination stream.
    */
-  [[nodiscard]] cudaError_t copy_to_host_async(range io_rng,
-                                               std::span<iovec const> host_buf,
-                                               cudaEvent_t event = nullptr) const noexcept
+  [[nodiscard]] cudaError_t copy_async(range io_rng,
+                                       std::span<iovec const> host_buf,
+                                       cudaEvent_t event = nullptr) const noexcept
   {
+    auto const r = copy_async_detailed(io_rng, host_buf, event);
+    return r.host_error ? cudaErrorUnknown : r.status;
+  }
+
+  /// Detailed D2H submission preserving pre-enqueue host exceptions and attempted flag.
+  [[nodiscard]] submit_result copy_to_host_async_detailed(
+    range io_rng, std::span<iovec const> host_buf, cudaEvent_t event = nullptr) const noexcept
+  {
+    submit_result out{};
+    int prev_device  = -1;
+    bool switched    = false;
+    auto restore_dev = [&]() noexcept {
+      if (switched) { std::ignore = cudaSetDevice(prev_device); }
+    };
     try {
-      if (d_buffer.data == nullptr) return cudaErrorInvalidValue;
-      if (io_rng.empty()) return cudaErrorInvalidValue;
-      if (io_rng.offset < req_rng.offset || io_rng.end() > req_rng.end()) {
-        return cudaErrorInvalidValue;
+      if (d_buffer.data == nullptr || io_rng.empty() || io_rng.offset < req_rng.offset ||
+          io_rng.end() > req_rng.end()) {
+        out.status = cudaErrorInvalidValue;
+        return out;
       }
 
       int target_device = device_id >= 0 ? device_id : d_buffer.device_id;
       if (target_device < 0) {
         auto const status = cudaGetDevice(&target_device);
-        if (status != cudaSuccess) return status;
+        if (status != cudaSuccess) {
+          out.status = status;
+          return out;
+        }
       }
-      rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{target_device}};
+      if (auto const st = cudaGetDevice(&prev_device); st != cudaSuccess) {
+        out.status = st;
+        return out;
+      }
+      if (prev_device != target_device) {
+        if (auto const st = cudaSetDevice(target_device); st != cudaSuccess) {
+          out.status = st;
+          return out;
+        }
+        switched = true;
+      }
 
       auto const* device_src = d_buffer.data + (io_rng.offset - req_rng.offset);
       std::size_t copied     = 0;
@@ -456,13 +644,43 @@ struct device_cpy_request {
         remaining -= bytes;
       }
 
-      if (remaining != 0) return cudaErrorInvalidValue;
+      if (remaining != 0) {
+        restore_dev();
+        out.status = cudaErrorInvalidValue;
+        return out;
+      }
+      out.attempted          = true;
       auto const copy_status = batch.enqueue(d_buffer.stream);
-      if (copy_status != cudaSuccess) return copy_status;
-      return event == nullptr ? cudaSuccess : cudaEventRecord(event, d_buffer.stream.get());
+      if (copy_status != cudaSuccess) {
+        restore_dev();
+        out.status = copy_status;
+        return out;
+      }
+      out.status = event == nullptr ? cudaSuccess : cudaEventRecord(event, d_buffer.stream.get());
+      restore_dev();
+      return out;
     } catch (...) {
-      return cudaErrorUnknown;
+      restore_dev();
+      out.host_error = std::current_exception();
+      if (!out.host_error) { out.host_error = detail::fallback_bad_alloc_ptr(); }
+      return out;
     }
+  }
+
+  /**
+   * @brief Copy the device source bytes of @p io_rng into host staging (writes).
+   *
+   * The mirror of @ref copy_async: @p io_rng must lie inside @c req_rng, and
+   * @p host_buf receives its bytes in order.  The copies are enqueued on
+   * @c d_buffer.stream, so they read the source after all work queued there
+   * before this call; the optional @p event is recorded after the last copy.
+   */
+  [[nodiscard]] cudaError_t copy_to_host_async(range io_rng,
+                                               std::span<iovec const> host_buf,
+                                               cudaEvent_t event = nullptr) const noexcept
+  {
+    auto const r = copy_to_host_async_detailed(io_rng, host_buf, event);
+    return r.host_error ? cudaErrorUnknown : r.status;
   }
 };
 

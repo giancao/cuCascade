@@ -99,28 +99,55 @@ std::unique_ptr<cache::cache_handle> advising_reader::route(std::size_t offset,
   return std::make_unique<cache::cache_handle>(std::move(handle));
 }
 
+namespace {
+
+struct change_reporting_read {
+  std::function<void(io_object const&)> on_changed;
+  std::shared_ptr<io_object> object;
+  // Declared last so it is destroyed (joined) before `on_changed` and `object`, ensuring any
+  // scan_cache state captured by `on_changed` outlives the underlying read.
+  std::future<std::size_t> read;
+
+  change_reporting_read(std::function<void(io_object const&)> hook,
+                        std::shared_ptr<io_object> obj,
+                        std::future<std::size_t> inner) noexcept
+    : on_changed(std::move(hook)), object(std::move(obj)), read(std::move(inner))
+  {
+  }
+
+  change_reporting_read(change_reporting_read&&) noexcept        = default;
+  change_reporting_read& operator=(change_reporting_read&&)      = delete;
+  change_reporting_read(change_reporting_read const&)            = delete;
+  change_reporting_read& operator=(change_reporting_read const&) = delete;
+  ~change_reporting_read() noexcept                              = default;
+
+  std::size_t operator()()
+  {
+    try {
+      return read.get();
+    } catch (object_changed_error const&) {
+      on_changed(*object);
+      throw;
+    }
+  }
+};
+
+}  // namespace
+
 std::future<std::size_t> advising_reader::report_changes(std::future<std::size_t> read) const
 {
   if (!_hooks.on_object_changed) { return read; }
-  // Still deferred, and dropping it still joins the read: that drops `read`. Captures are destroyed
-  // last first, so `read` is joined before `on_changed` can release the cache it reads through.
-  return std::async(
-    std::launch::deferred,
-    [on_changed = _hooks.on_object_changed, object = _object, read = std::move(read)]() mutable {
-      try {
-        return read.get();
-      } catch (object_changed_error const&) {
-        on_changed(*object);
-        throw;
-      }
-    });
+  // Copy the hook before moving `read` so a copy allocation failure still joins `read` on unwind.
+  auto hook = _hooks.on_object_changed;
+  return std::async(std::launch::deferred,
+                    change_reporting_read{std::move(hook), _object, std::move(read)});
 }
 
 std::size_t advising_reader::host_read(std::size_t offset, std::size_t size, std::uint8_t* dst)
 {
   auto const handle = route(offset, size, /*host=*/true);
   try {
-    return std::move(_context->host_read_async(*_object, offset, size, dst, handle.get())).get();
+    return io::sync_wait(_context->host_read_async(*_object, offset, size, dst, handle.get()));
   } catch (object_changed_error const&) {
     if (_hooks.on_object_changed) { _hooks.on_object_changed(*_object); }
     throw;
@@ -132,8 +159,8 @@ std::future<std::size_t> advising_reader::host_read_async(std::size_t offset,
                                                           std::uint8_t* dst)
 {
   auto const handle = route(offset, size, /*host=*/true);
-  return report_changes(bridge_semi_to_std(
-    [&] { return _context->host_read_async(*_object, offset, size, dst, handle.get()); }));
+  return report_changes(
+    bridge_sender_to_std(_context->host_read_async(*_object, offset, size, dst, handle.get())));
 }
 
 std::future<std::size_t> advising_reader::device_read_async(std::size_t offset,
@@ -142,9 +169,8 @@ std::future<std::size_t> advising_reader::device_read_async(std::size_t offset,
                                                             ::cuda::stream_ref stream)
 {
   auto const handle = route(offset, size, /*host=*/false);
-  return report_changes(bridge_semi_to_std([&] {
-    return _context->device_read_async(*_object, offset, size, dst, stream, handle.get());
-  }));
+  return report_changes(bridge_sender_to_std(
+    _context->device_read_async(*_object, offset, size, dst, stream, handle.get())));
 }
 
 }  // namespace cucascade::io

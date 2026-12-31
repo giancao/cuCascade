@@ -101,6 +101,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
     io/test_column_admission.cpp
     io/test_datasource_registry.cpp
     io/test_dispatch_failure_hook.cpp
+    io/test_io_sender.cpp
     io/test_io_utils.cpp
     io/test_object_cache.cpp
     io/test_object_identity.cpp
@@ -182,6 +183,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
                                                    CUDA::cudart_static)
 
   add_test(NAME cucascade_io_tests COMMAND cucascade_io_tests)
+  set_tests_properties(cucascade_io_tests PROPERTIES TIMEOUT 600)
 endif()
 
 if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)
@@ -189,6 +191,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)
   add_executable(
     cucascade_cudf_tests
     # Utils
+    utils/allocation_counter.cpp
     utils/cudf_test_utils.cpp
     # Data tests (cudf-backed representations / converters / profiler)
     data/test_bandwidth_profiler.cpp
@@ -242,6 +245,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)
 
   # Register tests with CTest
   add_test(NAME cucascade_cudf_tests COMMAND cucascade_cudf_tests)
+  set_tests_properties(cucascade_cudf_tests PROPERTIES TIMEOUT 600)
 endif()
 
 # Create topology discovery test executable

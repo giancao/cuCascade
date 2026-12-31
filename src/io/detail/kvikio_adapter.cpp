@@ -41,7 +41,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <deque>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -135,22 +134,22 @@ void merge_error(std::exception_ptr& current, std::exception_ptr incoming) noexc
     path, "open#" + std::to_string(next_open.fetch_add(1, std::memory_order_relaxed)));
 }
 
-/// Constructs an immovable stdexec operation state in place inside std::optional.
-template <class Make>
-struct in_place_from {
-  Make make;
-  // NOLINTNEXTLINE(google-explicit-constructor)
-  operator std::invoke_result_t<Make>() && { return make(); }
-};
-template <class Make>
-in_place_from(Make) -> in_place_from<Make>;
-
 struct batch_job;
+
+struct sub_batch_stop_env {
+  stdexec::inplace_stop_token token;
+
+  [[nodiscard]] stdexec::inplace_stop_token query(stdexec::get_stop_token_t) const noexcept
+  {
+    return token;
+  }
+};
 
 struct sub_batch_receiver {
   using receiver_concept = stdexec::receiver_t;
   batch_job* job;
 
+  [[nodiscard]] sub_batch_stop_env get_env() const noexcept;
   void set_value(std::size_t) && noexcept;
   void set_error(std::exception_ptr error) && noexcept;
   void set_stopped() && noexcept;
@@ -165,7 +164,18 @@ struct sub_batch_key {
   bool operator==(sub_batch_key const&) const noexcept = default;
 };
 
-struct batch_job {
+void fail_unsubmitted_slices(std::vector<prepared_io_slice>& pending) noexcept
+{
+  for (auto& slice : pending) {
+    if (slice.on_complete != nullptr) {
+      io::detail::completion_callback_scope const cb_guard;
+      (*slice.on_complete)(slice.h_buffer.fragments(), false);
+      slice.on_complete.reset();
+    }
+  }
+}
+
+struct batch_job final : public io::detail::async_source<std::size_t> {
   struct target {
     std::size_t slice_index{0};
     cache::cached_chunk* chunk{nullptr};  ///< non-null for fragmented cache chunks
@@ -188,32 +198,55 @@ struct batch_job {
   };
 
   std::shared_ptr<ioctx const> ctx_keepalive;
+  std::shared_ptr<io_object const> file_owner;
+  kvikio_io_object const* file_ptr{nullptr};
+  lifecycle_gate gate{};
   std::shared_ptr<kx::IoContext> kx_ctx;
   std::atomic<bool> const* ctx_closed{nullptr};
+  std::size_t staging_block_size{0};
+  bool has_device_staging{false};
   char const* caller_tag{"kvikio_ioctx"};
   bool defer_host_publication{false};
+  bool started{false};
 
   std::vector<prepared_io_slice> slices;
   std::vector<kx::HostChunk> host_chunks;
   std::vector<kx::ReadSlice> ordered_slices;
   std::unique_ptr<target[]> targets;
   std::size_t target_count{0};
-  std::deque<sub_batch> sub_batches;
+  stdexec::inplace_stop_source child_stop;
+  std::vector<sub_batch> sub_batches;
 
   std::size_t logical_bytes{0};
   io_attribution_commit attribution{};
+  bool external_failure_attribution{false};
+
+  io::detail::waiter<std::size_t>* waiter{nullptr};
+  std::atomic<bool> stop_requested{false};
 
   std::atomic<std::size_t> pending_batches{0};
   std::mutex err_mtx;
   std::exception_ptr error;
+  bool has_real_error{false};
+  bool saw_shutdown_cancel{false};
+  bool saw_stopped{false};
 
-  exec::promise<std::size_t> promise;
-  std::shared_ptr<batch_job> self;
+  ~batch_job() override
+  {
+    if (!started) { fail_unsubmitted_slices(slices); }
+  }
+
+  void request_stop() noexcept override
+  {
+    stop_requested.store(true, std::memory_order_release);
+    child_stop.request_stop();
+  }
 
   void complete_target(target& t, bool success) noexcept
   {
     auto& slice = slices[t.slice_index];
     if (slice.on_complete == nullptr) { return; }
+    io::detail::completion_callback_scope const cb_guard;
     if (t.chunk != nullptr) {
       (*slice.on_complete)(std::span<cache::cached_chunk* const>{&t.chunk, 1}, success);
     } else {
@@ -234,6 +267,7 @@ struct batch_job {
       if (cached_count == 0) { return; }
       auto& slice = job->slices[cached_slice];
       if (slice.on_complete != nullptr) {
+        io::detail::completion_callback_scope const cb_guard;
         (*slice.on_complete)(std::span<cache::cached_chunk* const>{cached.data(), cached_count},
                              true);
       }
@@ -272,25 +306,50 @@ struct batch_job {
     io::detail::defer_destroy_scope const guard;
     if (incoming != nullptr || stopped) {
       bool const closed = ctx_closed != nullptr && ctx_closed->load(std::memory_order_acquire);
-      std::exception_ptr translated =
-        incoming != nullptr ? translate_exception(std::move(incoming), closed, caller_tag)
-                            : make_canceled_ptr("kvikio: read was canceled");
-      std::lock_guard<std::mutex> lock(err_mtx);
-      merge_error(error, std::move(translated));
+      bool const shutdown_only = closed && !stop_requested.load(std::memory_order_acquire);
+      if (incoming != nullptr) {
+        bool canceled   = false;
+        auto translated = translate_exception(std::move(incoming), closed, caller_tag, &canceled);
+        std::lock_guard<std::mutex> lock(err_mtx);
+        if (canceled || is_canceled_error(translated)) {
+          if (shutdown_only) {
+            saw_shutdown_cancel = true;
+          } else {
+            saw_stopped = true;
+          }
+        } else {
+          has_real_error = true;
+          merge_error(error, std::move(translated));
+        }
+      } else {
+        std::lock_guard<std::mutex> lock(err_mtx);
+        if (shutdown_only) {
+          saw_shutdown_cancel = true;
+        } else {
+          saw_stopped = true;
+        }
+      }
     }
     if (pending_batches.fetch_sub(1, std::memory_order_acq_rel) == 1) { finalize(); }
   }
 
   void finalize() noexcept
   {
-    auto keep = std::move(self);
-    // The last acq_rel decrement observes every writer to error.
-    auto const final_error = std::move(error);
-    bool const success     = (final_error == nullptr);
+    io::detail::defer_destroy_scope const guard;
+    io::detail::source_ref<std::size_t> keep(this, io::detail::adopt_ref);
+
+    // The last acq_rel decrement observes every writer to error and terminal flags.
+    auto final_error           = std::move(error);
+    bool const real_err        = has_real_error && (final_error != nullptr);
+    bool const shutdown_cancel = !real_err && saw_shutdown_cancel && !saw_stopped;
+    bool const stopped_only    = !real_err && !shutdown_cancel && saw_stopped;
+    bool const success         = !real_err && !shutdown_cancel && !stopped_only;
+    auto const bytes           = logical_bytes;
 
     // Every sub-batch and every on_chunk_ready call strictly happened-before here.
     // Never publish an unsubmitted target (e.g. past-EOF fragmented chunk) or an
-    // undelivered cache chunk as READY (A-P0-2).
+    // undelivered cache chunk as READY (A-P0-2). Preserve B-15 partial publication
+    // for HTTP sibling targets that already arrived before a failure/stop.
     for (std::size_t i = 0; i < target_count; ++i) {
       auto& t = targets[i];
       if (t.reported.load(std::memory_order_acquire)) {
@@ -302,25 +361,42 @@ struct batch_job {
 
     if (success) {
       attribution.commit_success();
-    } else {
-      attribution.commit_failure(final_error);
+    } else if (!external_failure_attribution) {
+      if (real_err) {
+        attribution.commit_failure(final_error);
+      } else if (shutdown_cancel) {
+        attribution.commit_failure_category(/*canceled=*/true);
+      }
     }
 
-    try {
-      if (final_error != nullptr) {
-        promise.set_exception(std::move(final_error));
-      } else {
-        promise.set_value(logical_bytes);
-      }
-    } catch (...) {
-      CUCASCADE_LOG_ERROR("{}: failed to fulfill read promise", caller_tag);
+    auto* out_waiter = waiter;
+    auto ctx_keep    = std::move(ctx_keepalive);
+    // Destroy embedded KvikIO operation states and release kx_ctx before notifying
+    // the receiver so re-entrant ctx->shutdown() or operation destruction is safe.
+    sub_batches.clear();
+    kx_ctx.reset();
+    file_owner.reset();
+    keep.reset();
+
+    if (real_err) {
+      out_waiter->complete_error(std::move(final_error), /*is_canceled=*/false);
+    } else if (shutdown_cancel || stopped_only) {
+      out_waiter->complete_stopped(/*by_shutdown=*/shutdown_cancel);
+    } else {
+      out_waiter->complete_value(bytes);
     }
-    // `keep` drops here while io::detail::defer_destroy_scope is active, so if
-    // `ctx_keepalive` is the final reference to the KvikIO ioctx, its custom
-    // deleter defers destruction safely to the lifetime_domain reaper thread.
+    // `ctx_keep` drops here while io::detail::defer_destroy_scope is active, so if
+    // it is the final reference to the KvikIO ioctx, its custom deleter defers
+    // destruction safely to the lifetime_domain reaper thread.
   }
+
+  void start(io::detail::waiter<std::size_t>& w) noexcept override;
 };
 
+sub_batch_stop_env sub_batch_receiver::get_env() const noexcept
+{
+  return {job->child_stop.get_token()};
+}
 void sub_batch_receiver::set_value(std::size_t) && noexcept
 {
   job->on_sub_batch_done(nullptr, false);
@@ -331,276 +407,77 @@ void sub_batch_receiver::set_error(std::exception_ptr error) && noexcept
 }
 void sub_batch_receiver::set_stopped() && noexcept { job->on_sub_batch_done(nullptr, true); }
 
-}  // namespace
-
-void forward_kvikio_logs(char const* caller_tag) noexcept
-{
-  static std::once_flag once;
-  std::call_once(once, [caller_tag] {
-    try {
-      auto& logger = kvikio::default_logger();
-      if (std::getenv("KVIKIO_LOG_LEVEL") == nullptr) {
-        logger.set_level(to_kvikio_level(log::get_min_level()));
-      }
-      logger.sinks().push_back(std::make_shared<rapids_logger::callback_sink_mt>(&forward_record));
-    } catch (std::exception const& e) {
-      CUCASCADE_LOG_WARN("{}: cannot forward KvikIO logs: {}", caller_tag, e.what());
-    }
-  });
-}
-
-std::exception_ptr make_canceled_ptr(char const* what) noexcept
-try {
-  return std::make_exception_ptr(
-    std::system_error(std::make_error_code(std::errc::operation_canceled), what));
-} catch (...) {
-  return std::current_exception();
-}
-
-cudaError_t cu_result_to_cuda_error(CUresult code) noexcept
-{
-  switch (code) {
-    case CUDA_SUCCESS: return cudaSuccess;
-    case CUDA_ERROR_INVALID_VALUE: return cudaErrorInvalidValue;
-    case CUDA_ERROR_OUT_OF_MEMORY: return cudaErrorMemoryAllocation;
-    case CUDA_ERROR_NOT_INITIALIZED: return cudaErrorInitializationError;
-    case CUDA_ERROR_DEINITIALIZED: return cudaErrorCudartUnloading;
-    case CUDA_ERROR_NO_DEVICE: return cudaErrorNoDevice;
-    case CUDA_ERROR_INVALID_DEVICE: return cudaErrorInvalidDevice;
-    case CUDA_ERROR_INVALID_CONTEXT: return cudaErrorDeviceUninitialized;
-    case CUDA_ERROR_ECC_UNCORRECTABLE: return cudaErrorECCUncorrectable;
-    case CUDA_ERROR_ILLEGAL_ADDRESS: return cudaErrorIllegalAddress;
-    case CUDA_ERROR_LAUNCH_TIMEOUT: return cudaErrorLaunchTimeout;
-    case CUDA_ERROR_CONTEXT_IS_DESTROYED: return cudaErrorContextIsDestroyed;
-    case CUDA_ERROR_ASSERT: return cudaErrorAssert;
-    case CUDA_ERROR_HARDWARE_STACK_ERROR: return cudaErrorHardwareStackError;
-    case CUDA_ERROR_ILLEGAL_INSTRUCTION: return cudaErrorIllegalInstruction;
-    case CUDA_ERROR_MISALIGNED_ADDRESS: return cudaErrorMisalignedAddress;
-    case CUDA_ERROR_INVALID_ADDRESS_SPACE: return cudaErrorInvalidAddressSpace;
-    case CUDA_ERROR_INVALID_PC: return cudaErrorInvalidPc;
-    case CUDA_ERROR_LAUNCH_FAILED: return cudaErrorLaunchFailure;
-    case CUDA_ERROR_MPS_CLIENT_TERMINATED: return cudaErrorMpsClientTerminated;
-    case CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED: return cudaErrorStreamCaptureUnsupported;
-    case CUDA_ERROR_STREAM_CAPTURE_INVALIDATED: return cudaErrorStreamCaptureInvalidated;
-    case CUDA_ERROR_UNKNOWN: return cudaErrorUnknown;
-    default: return static_cast<cudaError_t>(code);
-  }
-}
-
-std::exception_ptr translate_exception(std::exception_ptr ep,
-                                       bool context_closed,
-                                       char const* caller_tag) noexcept
-try {
-  if (ep == nullptr) { return nullptr; }
-  try {
-    std::rethrow_exception(ep);
-  } catch (kx::NotImplementedError const& e) {
-    return std::make_exception_ptr(not_implemented_error(e.what()));
-  } catch (kx::ObjectChangedError const& e) {
-    return std::make_exception_ptr(
-      object_changed_error(e.object_path(), e.expected_tag(), e.observed_tag()));
-  } catch (kx::CredentialError const& e) {
-    return std::make_exception_ptr(credential_error(e.what()));
-  } catch (kx::CudaError const& e) {
-    auto const status = cu_result_to_cuda_error(e.code());
-    return std::make_exception_ptr(
-      cuda_status_error(status,
-                        std::string(caller_tag) + ": CUDA driver error (CUresult=" +
-                          std::to_string(static_cast<int>(e.code())) + "): " + e.what()));
-  } catch (std::invalid_argument const&) {
-    return ep;
-  } catch (std::logic_error const& e) {
-    if (context_closed) { return make_canceled_ptr(e.what()); }
-    return ep;
-  } catch (...) {
-    return ep;
-  }
-} catch (...) {
-  // Formatting the translated exception can itself run out of memory.
-  return std::current_exception();
-}
-
-std::vector<int> intersect_with_process_affinity(std::vector<int> const& requested,
-                                                 char const* caller_tag)
-{
-  if (requested.empty()) { return {}; }
-  cpu_set_t mask;
-  CPU_ZERO(&mask);
-  if (::sched_getaffinity(0, sizeof(mask), &mask) != 0) { return {}; }
-  std::vector<int> result;
-  result.reserve(requested.size());
-  for (int const cpu : requested) {
-    if (cpu >= 0 && cpu < CPU_SETSIZE && CPU_ISSET(static_cast<std::size_t>(cpu), &mask)) {
-      result.push_back(cpu);
-    }
-  }
-  if (result.empty()) {
-    CUCASCADE_LOG_WARN(
-      "{}: NUMA CPU list has empty intersection with process affinity; "
-      "leaving reactor workers unpinned",
-      caller_tag);
-  }
-  return result;
-}
-
-kx::IoPriority to_kvikio_priority(io_priority priority) noexcept
-{
-  return resolve_priority(priority, io_priority::high) == io_priority::low ? kx::IoPriority::LOW
-                                                                           : kx::IoPriority::HIGH;
-}
-
-int current_cuda_device(char const* caller_tag)
-{
-  int device        = 0;
-  auto const status = cudaGetDevice(&device);
-  if (status != cudaSuccess) {
-    throw cuda_status_error(status, std::string(caller_tag) + ": cudaGetDevice");
-  }
-  return device;
-}
-
-kvikio_io_object::kvikio_io_object(std::string path,
-                                   kx::IoObject handle,
-                                   ioctx const* owner,
-                                   bool is_remote)
-  : _path(std::move(path)),
-    _handle(std::move(handle)),
-    _size(_handle.size()),
-    _owner(owner->weak_from_this()),
-    _is_remote(is_remote)
-{
-  auto const id = _handle.identity();
-  if (_is_remote) {
-    _etag                = std::string(_handle.etag());
-    _has_strong_identity = !id.empty() && !_etag.empty();
-    _cache_id            = make_remote_cache_id(_path, _etag, _has_strong_identity);
-  } else {
-    _cache_id = _path;
-    if (!id.empty()) {
-      _identity.kind = identity_kind::object_tag;
-      _identity.size = _size;
-      _identity.version.assign(id.data(), id.size());
-      _has_strong_identity = true;
-    }
-  }
-}
-
-kvikio_io_object const& as_kvikio_object(io_object const& object,
-                                         ioctx const* expected_owner,
-                                         char const* caller_tag)
-{
-  auto const* file = dynamic_cast<kvikio_io_object const*>(&object);
-  if (file == nullptr) {
-    throw std::invalid_argument(std::string(caller_tag) + ": io_object was not opened by a " +
-                                caller_tag);
-  }
-  if (expected_owner != nullptr && !file->owned_by(*expected_owner)) {
-    throw std::invalid_argument(std::string(caller_tag) + ": io_object was opened by a different " +
-                                caller_tag);
-  }
-  return *file;
-}
-
-static void fail_unsubmitted_slices(std::vector<prepared_io_slice>& pending) noexcept
-{
-  for (auto& slice : pending) {
-    if (slice.on_complete != nullptr) {
-      (*slice.on_complete)(slice.h_buffer.fragments(), false);
-      slice.on_complete.reset();
-    }
-  }
-}
-
-exec::semi_future<std::size_t> reject_mixed_readv(std::vector<prepared_io_slice>& pending,
-                                                  std::exception_ptr error) noexcept
-{
-  exec::semi_future<std::size_t> future;
-  try {
-    future = exec::make_semi_future<std::size_t>(std::move(error));
-  } catch (std::bad_alloc const&) {
-    // A ready state is required even to report allocation failure.
-    future = exec::make_semi_future<std::size_t>(std::current_exception());
-  }
-  fail_unsubmitted_slices(pending);
-  return future;
-}
-
-std::size_t run_host_read(ioctx const& owner,
-                          std::shared_ptr<kx::IoContext> const& kx_ctx,
-                          std::atomic<bool> const& closed,
-                          io_object const& obj,
-                          std::size_t offset,
-                          std::size_t size,
-                          std::uint8_t* dst,
-                          char const* caller_tag)
-try {
-  auto const& file = as_kvikio_object(obj, &owner, caller_tag);
-
-  if (size == 0 || offset >= file.size()) { return 0; }
-  if (dst == nullptr) { throw std::invalid_argument("host read destination is null"); }
-  size = std::min(size, file.size() - offset);
-
-  kx::ReadSlice slice{};
-  slice.range       = kx::ByteRange{offset, size};
-  slice.host_buffer = dst;
-  kx::ReadOptions opts{};
-  opts.priority = kx::IoPriority::HIGH;
-
-  try {
-    auto const result = stdexec::sync_wait(kx_ctx->read(file.handle(), slice, opts));
-    if (!result.has_value()) {
-      throw std::system_error(std::make_error_code(std::errc::operation_canceled),
-                              std::string(caller_tag) + ": host read was canceled");
-    }
-    return std::get<0>(*result);
-  } catch (...) {
-    std::rethrow_exception(translate_exception(
-      std::current_exception(), closed.load(std::memory_order_acquire), caller_tag));
-  }
-} catch (...) {
-  io_attribution_commit{owner.attribution_ledger(), owner.attribution_role()}.commit_failure(
-    std::current_exception());
-  throw;
-}
-
-exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
-                                                  std::shared_ptr<kx::IoContext> kx_ctx,
-                                                  submission_tracker::scope&& submission,
-                                                  std::atomic<bool> const& closed,
-                                                  std::size_t staging_block_size,
-                                                  bool has_device_staging,
-                                                  io_object const& obj,
-                                                  std::vector<prepared_io_slice>&& input_slices,
-                                                  char const* caller_tag) noexcept
+void batch_job::start(io::detail::waiter<std::size_t>& w) noexcept
 {
   io::detail::defer_destroy_scope const guard;
-  auto keepalive        = owner.shared_from_this();
-  auto submission_guard = std::move(submission);
+  // Take the input owner on the launch stack. Only admitted slices outlive start.
+  std::vector<prepared_io_slice> input_slices;
+  input_slices.swap(slices);
+  started                      = true;
+  external_failure_attribution = w.external_failure_attribution;
 
-  std::shared_ptr<batch_job> job;
-  exec::semi_future<std::size_t> future;
+  if (stop_requested.load(std::memory_order_acquire)) {
+    fail_unsubmitted_slices(input_slices);
+    auto ctx_keep = std::move(ctx_keepalive);
+    file_owner.reset();
+    w.complete_stopped();
+    return;
+  }
+
+  submission_tracker::scope sub_scope;
+  bool gate_closed      = false;
+  bool gate_not_started = false;
+  kx_ctx                = gate.acquire(gate.provider, sub_scope, gate_closed, gate_not_started);
+  if (kx_ctx == nullptr) {
+    bool const pre_stopped = stop_requested.load(std::memory_order_acquire);
+    std::exception_ptr err;
+    if (!pre_stopped && !gate_closed) {
+      err = io::detail::make_error_ptr_from([tag = caller_tag] {
+        return std::logic_error(std::string(tag) + ": context must be started before reading");
+      });
+    }
+    fail_unsubmitted_slices(input_slices);
+    auto ctx_keep = std::move(ctx_keepalive);
+    file_owner.reset();
+    if (pre_stopped) {
+      w.complete_stopped();
+      return;
+    }
+    if (gate_closed) {
+      if (!external_failure_attribution) { attribution.commit_failure_category(/*canceled=*/true); }
+      w.complete_stopped(/*by_shutdown=*/true);
+      return;
+    }
+
+    if (!external_failure_attribution) { attribution.commit_failure_category(/*canceled=*/false); }
+    w.complete_error(std::move(err), /*is_canceled=*/false);
+    return;
+  }
+
+  if (stop_requested.load(std::memory_order_acquire)) {
+    sub_scope.release();
+    fail_unsubmitted_slices(input_slices);
+    kx_ctx.reset();
+    auto ctx_keep = std::move(ctx_keepalive);
+    file_owner.reset();
+    w.complete_stopped();
+    return;
+  }
+
+  bool has_pure_device = false;
+  for (auto const& s : input_slices) {
+    if (s.has_device_request() && !s.has_host_request()) {
+      has_pure_device = true;
+      break;
+    }
+  }
+  if (gate.on_started != nullptr) { gate.on_started(gate.provider, *kx_ctx, has_pure_device); }
+
   try {
-    auto const& file = as_kvikio_object(obj, &owner, caller_tag);
-
-    if (input_slices.empty()) { return exec::make_semi_future<std::size_t>(0); }
-
-    // An inline EOF callback may drop the last external file handle before
-    // the remaining slices have been connected to their senders.
-    auto const file_owner       = file.shared_from_this();
+    auto const& file            = *file_ptr;
     std::size_t const file_size = file.size();
 
-    job                         = std::make_shared<batch_job>();
-    job->ctx_keepalive          = std::move(keepalive);
-    job->kx_ctx                 = std::move(kx_ctx);
-    job->ctx_closed             = &closed;
-    job->caller_tag             = caller_tag;
-    job->defer_host_publication = owner.type() == io_context_type::restful;
-    job->attribution.ledger     = owner.attribution_ledger();
-    job->attribution.role       = owner.attribution_role();
-
-    // Even inline EOF callbacks can release resources needed to construct a result.
-    future = job->promise.get_semi_future();
-    job->slices.reserve(input_slices.size());
+    slices.reserve(input_slices.size());
     int resolved_current_device = -1;
 
     // 1. Validate, drop empty / past-EOF slices, clamp logical windows, compute R12 attribution.
@@ -619,10 +496,9 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
             slice.rng.size,
             file_size);
         }
-        if (slice.on_complete != nullptr) {
-          (*slice.on_complete)(slice.h_buffer.fragments(), false);
-          slice.on_complete.reset();
-        }
+        // Leave EOF/empty slice in `input_slices` with its `on_complete` intact; it will be
+        // settled AFTER `sub_scope.release()` so a re-entrant callback calling `ctx->shutdown()`
+        // never deadlocks on the submission tracker or overwrites an all-EOF 0-byte result (§4.3).
         continue;
       }
 
@@ -637,10 +513,10 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
       }
 
       slice.rng.size = std::min(slice.rng.size, file_size - slice.rng.offset);
-      if (slice.rng.size > std::numeric_limits<std::size_t>::max() - job->logical_bytes) {
+      if (slice.rng.size > std::numeric_limits<std::size_t>::max() - logical_bytes) {
         throw std::overflow_error(std::string(caller_tag) + ": mixed read byte count overflow");
       }
-      job->logical_bytes += slice.rng.size;
+      logical_bytes += slice.rng.size;
 
       if (slice.has_device_request() && slice.d_buffer.device_id < 0) {
         if (resolved_current_device < 0) {
@@ -650,36 +526,41 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
       }
 
       if (slice.is_prefetch) {
-        job->attribution.prefetch_bytes += slice.rng.size;
+        attribution.prefetch_bytes += slice.rng.size;
       } else if (slice.has_host_request() && slice.has_device_request()) {
-        job->attribution.dual_target_bytes += slice.rng.size;
+        attribution.dual_target_bytes += slice.rng.size;
         if (slice.is_fragmented() && slice.h_buffer.fragments().size() > 1) {
-          ++job->attribution.dual_merged_slices;
+          ++attribution.dual_merged_slices;
         }
       } else if (slice.has_device_request()) {
-        job->attribution.demand_device_bytes += slice.rng.size;
+        attribution.demand_device_bytes += slice.rng.size;
       } else {
-        job->attribution.demand_host_bytes += slice.rng.size;
+        attribution.demand_host_bytes += slice.rng.size;
       }
 
-      job->slices.push_back(std::move(slice));
+      slices.push_back(std::move(slice));
     }
 
-    if (job->slices.empty()) {
-      job->promise.set_value(std::size_t{0});
-      return future;
+    if (slices.empty()) {
+      sub_scope.release();
+      kx_ctx.reset();
+      auto ctx_keep = std::move(ctx_keepalive);
+      file_owner.reset();
+      fail_unsubmitted_slices(input_slices);
+      w.complete_value(std::size_t{0});
+      return;
     }
 
     // Pin nullptr -> cudaStreamLegacy and replace cudaStreamPerThread with a borrowed stand-in
-    // stream (kept alive via `slice.d_buffer.stream_owner` inside `job->slices`), matching
+    // stream (kept alive via `slice.d_buffer.stream_owner` inside `slices`), matching
     // `uring_ioctx` / `rest_ioctx` provider parity while keeping KvikIO PTDS-free.
-    io::detail::resolve_default_streams(job->slices);
+    io::detail::resolve_default_streams(slices);
 
     // 2. Count total targets upfront so target array (containing std::atomic<bool>) is
     //    allocated once with stable addresses.
     std::size_t total_targets     = 0;
     std::size_t total_host_chunks = 0;
-    for (auto const& s : job->slices) {
+    for (auto const& s : slices) {
       if (s.is_fragmented()) {
         auto const n = s.h_buffer.fragments().size();
         total_targets += n;
@@ -688,12 +569,12 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
         ++total_targets;
       }
     }
-    job->targets      = std::make_unique<batch_job::target[]>(total_targets);
-    job->target_count = total_targets;
-    if (total_host_chunks != 0) { job->host_chunks.reserve(total_host_chunks); }
+    targets      = std::make_unique<target[]>(total_targets);
+    target_count = total_targets;
+    if (total_host_chunks != 0) { host_chunks.reserve(total_host_chunks); }
 
-    std::vector<batch_job::pending_slice_desc> pending_descs;
-    pending_descs.reserve(job->slices.size());
+    std::vector<pending_slice_desc> pending_descs;
+    pending_descs.reserve(slices.size());
     std::size_t next_target = 0;
 
     auto make_key = [](prepared_io_slice const& s, bool force_device) noexcept {
@@ -708,13 +589,13 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
     };
 
     // 3. Build ReadSlice descriptors for all 4 prepared_io_slice shapes (R04/R05).
-    for (std::size_t si = 0; si < job->slices.size(); ++si) {
-      auto const& s = job->slices[si];
+    for (std::size_t si = 0; si < slices.size(); ++si) {
+      auto const& s = slices[si];
       range const L = s.rng;
 
       if (!s.is_fragmented()) {
         std::size_t const tid = next_target++;
-        auto& t               = job->targets[tid];
+        auto& t               = targets[tid];
         t.slice_index         = si;
         t.chunk               = nullptr;
         t.submitted           = true;
@@ -731,7 +612,7 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
           rs.host_buffer = hptr;
         }
         if (s.has_device_request()) { rs.device_buffer = s.d_buffer.data; }
-        pending_descs.push_back(batch_job::pending_slice_desc{
+        pending_descs.push_back(pending_slice_desc{
           .key                = make_key(s, s.has_device_request()),
           .slice              = rs,
           .host_chunks_offset = 0,
@@ -761,7 +642,7 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
       std::size_t prev_end = 0;
       for (auto* chunk : frags) {
         std::size_t const tid = next_target++;
-        auto& t               = job->targets[tid];
+        auto& t               = targets[tid];
         t.slice_index         = si;
         t.chunk               = chunk;
         t.submitted           = false;
@@ -831,7 +712,7 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
         gap_rs.range         = kx::ByteRange{ov_lo, ov_hi - ov_lo};
         gap_rs.device_buffer = s.d_buffer.data + (ov_lo - L.offset);
         gap_rs.id            = std::numeric_limits<std::uint64_t>::max();
-        pending_descs.push_back(batch_job::pending_slice_desc{
+        pending_descs.push_back(pending_slice_desc{
           .key                = make_key(s, /*force_device=*/true),
           .slice              = gap_rs,
           .host_chunks_offset = 0,
@@ -858,9 +739,9 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
         }
         std::size_t const run_lo = pieces[run_begin].hc.range.offset;
         std::size_t const run_hi = pieces[run_end - 1].hc.range.end();
-        std::size_t const hc_off = job->host_chunks.size();
+        std::size_t const hc_off = host_chunks.size();
         for (std::size_t p = run_begin; p < run_end; ++p) {
-          job->host_chunks.push_back(pieces[p].hc);
+          host_chunks.push_back(pieces[p].hc);
         }
         std::size_t const hc_cnt = run_end - run_begin;
 
@@ -882,7 +763,7 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
           }
         }
 
-        pending_descs.push_back(batch_job::pending_slice_desc{
+        pending_descs.push_back(pending_slice_desc{
           .key                = make_key(s, attach_device),
           .slice              = rs,
           .host_chunks_offset = hc_off,
@@ -892,23 +773,23 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
         if (run_end < pieces.size()) { emit_device_gap(run_hi, pieces[run_end].hc.range.offset); }
         run_begin = run_end;
       }
-      if (slice_strict_subrange) { ++job->attribution.dual_strict_subrange_slices; }
+      if (slice_strict_subrange) { ++attribution.dual_strict_subrange_slices; }
 
       if (pieces.back().hc.range.end() < L.end()) {
         emit_device_gap(pieces.back().hc.range.end(), L.end());
       }
     }
 
-    // 4. Freeze `job->host_chunks` (never push again!) and bind `ReadSlice::host_chunks` spans.
+    // 4. Freeze `host_chunks` (never push again!) and bind `ReadSlice::host_chunks` spans.
     for (auto& desc : pending_descs) {
       if (desc.host_chunks_count != 0) {
         desc.slice.host_chunks = std::span<kx::HostChunk const>{
-          job->host_chunks.data() + desc.host_chunks_offset, desc.host_chunks_count};
+          host_chunks.data() + desc.host_chunks_offset, desc.host_chunks_count};
       }
     }
 
     // 5. Group descriptors by (has_device, device_id, stream, priority) while preserving order.
-    job->ordered_slices.reserve(pending_descs.size());
+    ordered_slices.reserve(pending_descs.size());
     bool homogeneous = true;
     for (std::size_t i = 1; i < pending_descs.size(); ++i) {
       if (!(pending_descs[i].key == pending_descs[0].key)) {
@@ -918,9 +799,10 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
     }
     if (!pending_descs.empty() && homogeneous) {
       for (auto const& desc : pending_descs) {
-        job->ordered_slices.push_back(desc.slice);
+        ordered_slices.push_back(desc.slice);
       }
-      auto& sb         = job->sub_batches.emplace_back();
+      sub_batches      = std::vector<sub_batch>(1);
+      auto& sb         = sub_batches.front();
       sb.key           = pending_descs[0].key;
       sb.slices_offset = 0;
       sb.slices_count  = pending_descs.size();
@@ -939,70 +821,358 @@ exec::semi_future<std::size_t> submit_mixed_readv(ioctx& owner,
         }
         group_indices[g].push_back(i);
       }
+      sub_batches = std::vector<sub_batch>(group_keys.size());
       for (std::size_t g = 0; g < group_keys.size(); ++g) {
-        std::size_t const off = job->ordered_slices.size();
+        std::size_t const off = ordered_slices.size();
         for (std::size_t const idx : group_indices[g]) {
-          job->ordered_slices.push_back(pending_descs[idx].slice);
+          ordered_slices.push_back(pending_descs[idx].slice);
         }
-        auto& sb         = job->sub_batches.emplace_back();
+        auto& sb         = sub_batches[g];
         sb.key           = group_keys[g];
         sb.slices_offset = off;
         sb.slices_count  = group_indices[g].size();
       }
     }
 
-    if (job->sub_batches.empty()) {
-      for (std::size_t i = 0; i < job->target_count; ++i) {
-        job->complete_target(job->targets[i], false);
+    if (sub_batches.empty()) {
+      sub_scope.release();
+      fail_unsubmitted_slices(input_slices);
+      for (std::size_t i = 0; i < target_count; ++i) {
+        complete_target(targets[i], false);
       }
-      job->promise.set_value(std::size_t{0});
-      return future;
+      kx_ctx.reset();
+      auto ctx_keep = std::move(ctx_keepalive);
+      file_owner.reset();
+      w.complete_value(std::size_t{0});
+      return;
     }
 
     // 6. Connect EVERY sub-batch BEFORE starting ANY sub-batch, so any synchronous
     //    validation throw leaves zero sub-batches in flight.
-    kx::ReadyChunkCallback const ready_cb{&batch_job::on_chunk_ready, job.get()};
-    for (auto& sb : job->sub_batches) {
+    kx::ReadyChunkCallback const ready_cb{&batch_job::on_chunk_ready, this};
+    for (auto& sb : sub_batches) {
       kx::ReadOptions opts{};
       opts.priority = sb.key.priority;
       if (sb.key.has_device) {
         opts.device_id = sb.key.device_id;
         opts.stream    = sb.key.stream;
       }
-      std::span<kx::ReadSlice const> const span{job->ordered_slices.data() + sb.slices_offset,
+      std::span<kx::ReadSlice const> const span{ordered_slices.data() + sb.slices_offset,
                                                 sb.slices_count};
-      sb.op.emplace(in_place_from{[&] {
-        return stdexec::connect(job->kx_ctx->batch_read(file.handle(), span, opts, ready_cb),
-                                sub_batch_receiver{job.get()});
+      sb.op.emplace(io::detail::in_place_from{[&] {
+        return stdexec::connect(kx_ctx->batch_read(file.handle(), span, opts, ready_cb),
+                                sub_batch_receiver{this});
       }});
     }
+  } catch (...) {
+    sub_scope.release();
+    bool closed_rejection = false;
+    auto translated =
+      translate_exception(std::current_exception(),
+                          ctx_closed != nullptr && ctx_closed->load(std::memory_order_acquire),
+                          caller_tag,
+                          &closed_rejection);
+    bool const canceled = closed_rejection || is_canceled_error(translated);
+    if (!external_failure_attribution) { attribution.commit_failure_category(canceled); }
+    fail_unsubmitted_slices(slices);
+    fail_unsubmitted_slices(input_slices);
+    sub_batches.clear();
+    kx_ctx.reset();
+    auto ctx_keep = std::move(ctx_keepalive);
+    file_owner.reset();
+    w.complete_error(std::move(translated), canceled);
+    return;
+  }
 
-    // 7. Arm self-ownership & fan-in counter, then start all sub-batches.
-    job->pending_batches.store(job->sub_batches.size(), std::memory_order_release);
-    job->self = job;
+  // 7. Arm +1 launch credit so sub_scope.release() strictly happens-before finalize()
+  //    even if every sub-batch completes inline inside stdexec::start() (§4.3).
+  waiter = &w;
+  pending_batches.store(sub_batches.size() + 1, std::memory_order_release);
+  this->add_ref();  // adopted by finalize()
+  io::detail::source_ref<std::size_t> launch_keep(this, io::detail::retain_ref);
 
-    // Keep job alive even when every sender completes inside start().
-    for (auto& sb : job->sub_batches) {
-      stdexec::start(sb.op.value());
+  for (auto& sb : sub_batches) {
+    stdexec::start(sb.op.value());
+  }
+  sub_scope.release();
+  fail_unsubmitted_slices(input_slices);
+  if (pending_batches.fetch_sub(1, std::memory_order_acq_rel) == 1) { finalize(); }
+}
+
+}  // namespace
+
+void forward_kvikio_logs(char const* caller_tag) noexcept
+{
+  static std::once_flag once;
+  std::call_once(once, [caller_tag] {
+    try {
+      auto& logger = kvikio::default_logger();
+      if (std::getenv("KVIKIO_LOG_LEVEL") == nullptr) {
+        logger.set_level(to_kvikio_level(log::get_min_level()));
+      }
+      logger.sinks().push_back(std::make_shared<rapids_logger::callback_sink_mt>(&forward_record));
+    } catch (std::exception const& e) {
+      CUCASCADE_LOG_WARN("{}: cannot forward KvikIO logs: {}", caller_tag, e.what());
     }
-    return future;
+  });
+}
+
+std::exception_ptr make_canceled_ptr(char const* what) noexcept
+{
+  return io::detail::make_error_ptr_from([what] {
+    return std::system_error(std::make_error_code(std::errc::operation_canceled), what);
+  });
+}
+
+cudaError_t cu_result_to_cuda_error(CUresult code) noexcept
+{
+  switch (code) {
+    case CUDA_SUCCESS: return cudaSuccess;
+    case CUDA_ERROR_INVALID_VALUE: return cudaErrorInvalidValue;
+    case CUDA_ERROR_OUT_OF_MEMORY: return cudaErrorMemoryAllocation;
+    case CUDA_ERROR_NOT_INITIALIZED: return cudaErrorInitializationError;
+    case CUDA_ERROR_DEINITIALIZED: return cudaErrorCudartUnloading;
+    case CUDA_ERROR_NO_DEVICE: return cudaErrorNoDevice;
+    case CUDA_ERROR_INVALID_DEVICE: return cudaErrorInvalidDevice;
+    case CUDA_ERROR_INVALID_CONTEXT: return cudaErrorDeviceUninitialized;
+    case CUDA_ERROR_ECC_UNCORRECTABLE: return cudaErrorECCUncorrectable;
+    case CUDA_ERROR_ILLEGAL_ADDRESS: return cudaErrorIllegalAddress;
+    case CUDA_ERROR_LAUNCH_TIMEOUT: return cudaErrorLaunchTimeout;
+    case CUDA_ERROR_CONTEXT_IS_DESTROYED: return cudaErrorContextIsDestroyed;
+    case CUDA_ERROR_ASSERT: return cudaErrorAssert;
+    case CUDA_ERROR_HARDWARE_STACK_ERROR: return cudaErrorHardwareStackError;
+    case CUDA_ERROR_ILLEGAL_INSTRUCTION: return cudaErrorIllegalInstruction;
+    case CUDA_ERROR_MISALIGNED_ADDRESS: return cudaErrorMisalignedAddress;
+    case CUDA_ERROR_INVALID_ADDRESS_SPACE: return cudaErrorInvalidAddressSpace;
+    case CUDA_ERROR_INVALID_PC: return cudaErrorInvalidPc;
+    case CUDA_ERROR_LAUNCH_FAILED: return cudaErrorLaunchFailure;
+    case CUDA_ERROR_MPS_CLIENT_TERMINATED: return cudaErrorMpsClientTerminated;
+    case CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED: return cudaErrorStreamCaptureUnsupported;
+    case CUDA_ERROR_STREAM_CAPTURE_INVALIDATED: return cudaErrorStreamCaptureInvalidated;
+    case CUDA_ERROR_UNKNOWN: return cudaErrorUnknown;
+    default: return static_cast<cudaError_t>(code);
+  }
+}
+
+std::exception_ptr translate_exception(std::exception_ptr ep,
+                                       bool context_closed,
+                                       char const* caller_tag,
+                                       bool* closed_rejection) noexcept
+try {
+  if (ep == nullptr) { return nullptr; }
+  try {
+    std::rethrow_exception(ep);
+  } catch (kx::NotImplementedError const& e) {
+    return std::make_exception_ptr(not_implemented_error(e.what()));
+  } catch (kx::ObjectChangedError const& e) {
+    return std::make_exception_ptr(
+      object_changed_error(e.object_path(), e.expected_tag(), e.observed_tag()));
+  } catch (kx::CredentialError const& e) {
+    return std::make_exception_ptr(credential_error(e.what()));
+  } catch (kx::CudaError const& e) {
+    auto const status = cu_result_to_cuda_error(e.code());
+    try {
+      return std::make_exception_ptr(
+        cuda_status_error(status,
+                          std::string(caller_tag) + ": CUDA driver error (CUresult=" +
+                            std::to_string(static_cast<int>(e.code())) + "): " + e.what()));
+    } catch (...) {
+      // Preserve fatal CUDA status code even if message string formatting runs out of memory.
+      return io::detail::make_error_ptr_from([status] { return cuda_status_error(status, ""); });
+    }
+  } catch (std::invalid_argument const&) {
+    return ep;
+  } catch (std::logic_error const& e) {
+    if (context_closed) {
+      if (closed_rejection) { *closed_rejection = true; }
+      return make_canceled_ptr(e.what());
+    }
+    return ep;
+  } catch (...) {
+    return ep;
+  }
+} catch (...) {
+  // Formatting the translated exception can itself run out of memory.
+  auto current = std::current_exception();
+  return current ? current : io::detail::fallback_bad_alloc_ptr();
+}
+
+std::vector<int> intersect_with_process_affinity(std::vector<int> const& requested,
+                                                 char const* caller_tag)
+{
+  if (requested.empty()) { return {}; }
+  cpu_set_t mask;
+  CPU_ZERO(&mask);
+  if (::sched_getaffinity(0, sizeof(mask), &mask) != 0) { return {}; }
+  std::vector<int> result;
+  result.reserve(requested.size());
+  for (int const cpu : requested) {
+    if (cpu >= 0 && cpu < CPU_SETSIZE && CPU_ISSET(static_cast<std::size_t>(cpu), &mask)) {
+      result.push_back(cpu);
+    }
+  }
+  if (result.empty()) {
+    CUCASCADE_LOG_WARN(
+      "{}: NUMA CPU list has empty intersection with process affinity; "
+      "leaving reactor workers unpinned",
+      caller_tag);
+  }
+  return result;
+}
+
+kx::IoPriority to_kvikio_priority(io_priority priority) noexcept
+{
+  return resolve_priority(priority, io_priority::high) == io_priority::low ? kx::IoPriority::LOW
+                                                                           : kx::IoPriority::HIGH;
+}
+
+int current_cuda_device(char const* caller_tag)
+{
+  int device        = 0;
+  auto const status = cudaGetDevice(&device);
+  if (status != cudaSuccess) {
+    std::rethrow_exception(io::detail::make_cuda_status_error_ptr(
+      status, [caller_tag] { return std::string(caller_tag) + ": cudaGetDevice"; }));
+  }
+  return device;
+}
+
+kvikio_io_object::kvikio_io_object(std::string path,
+                                   kx::IoObject handle,
+                                   ioctx const* owner,
+                                   bool is_remote)
+  : _path(std::move(path)),
+    _handle(std::move(handle)),
+    _size(_handle.size()),
+    _owner(owner->weak_from_this()),
+    _is_remote(is_remote)
+{
+  auto const id = _handle.identity();
+  if (_is_remote) {
+    _etag                = std::string(_handle.etag());
+    _has_strong_identity = !id.empty() && !_etag.empty();
+    _cache_id            = make_remote_cache_id(_path, _etag, _has_strong_identity);
+  } else {
+    _cache_id = _path;
+    if (!id.empty()) {
+      _identity.kind = identity_kind::object_tag;
+      _identity.size = _size;
+      _identity.version.assign(id.data(), id.size());
+      _has_strong_identity = true;
+    }
+  }
+}
+
+kvikio_io_object const& as_kvikio_object(io_object const& object,
+                                         ioctx const* expected_owner,
+                                         char const* caller_tag)
+{
+  auto const* file = dynamic_cast<kvikio_io_object const*>(&object);
+  if (file == nullptr) {
+    throw std::invalid_argument(std::string(caller_tag) + ": io_object was not opened by a " +
+                                caller_tag);
+  }
+  if (expected_owner != nullptr && !file->owned_by(*expected_owner)) {
+    throw std::invalid_argument(std::string(caller_tag) + ": io_object was opened by a different " +
+                                caller_tag);
+  }
+  return *file;
+}
+
+bytes_sender reject_mixed_readv(std::vector<prepared_io_slice>& pending,
+                                std::exception_ptr error,
+                                bool is_canceled) noexcept
+{
+  if (!error) { error = io::detail::fallback_bad_alloc_ptr(); }
+  fail_unsubmitted_slices(pending);
+  return io::detail::make_error_sender<std::size_t>(std::move(error), is_canceled);
+}
+
+std::size_t run_host_read(ioctx const& owner,
+                          std::shared_ptr<kx::IoContext> const& kx_ctx,
+                          std::atomic<bool> const& closed,
+                          io_object const& obj,
+                          std::size_t offset,
+                          std::size_t size,
+                          std::uint8_t* dst,
+                          char const* caller_tag)
+try {
+  auto const& file = as_kvikio_object(obj, &owner, caller_tag);
+
+  if (size == 0 || offset >= file.size()) { return 0; }
+  if (dst == nullptr) { throw std::invalid_argument("host read destination is null"); }
+  size = std::min(size, file.size() - offset);
+
+  kx::ReadSlice slice{};
+  slice.range       = kx::ByteRange{offset, size};
+  slice.host_buffer = dst;
+  kx::ReadOptions opts{};
+  opts.priority = kx::IoPriority::HIGH;
+
+  try {
+    auto const result = stdexec::sync_wait(kx_ctx->read(file.handle(), slice, opts));
+    if (!result.has_value()) { throw io::detail::closed_read{"host read was canceled"}; }
+    return std::get<0>(*result);
+  } catch (io::detail::closed_read const&) {
+    throw;
+  } catch (...) {
+    bool closed_rejection = false;
+    auto err              = translate_exception(std::current_exception(),
+                                   closed.load(std::memory_order_acquire),
+                                   caller_tag,
+                                   &closed_rejection);
+    if (closed_rejection) { throw io::detail::closed_read{"host read was canceled"}; }
+    std::rethrow_exception(err);
+  }
+} catch (io::detail::closed_read const& reason) {
+  io_attribution_commit{owner.attribution_ledger(), owner.attribution_role()}
+    .commit_failure_category(true);
+  std::rethrow_exception(make_canceled_ptr(reason.message));
+} catch (...) {
+  io_attribution_commit{owner.attribution_ledger(), owner.attribution_role()}.commit_failure(
+    std::current_exception());
+  throw;
+}
+
+bytes_sender make_mixed_readv_sender(ioctx& owner,
+                                     lifecycle_gate gate,
+                                     std::atomic<bool> const& closed,
+                                     std::size_t staging_block_size,
+                                     bool has_device_staging,
+                                     io_object const& obj,
+                                     std::vector<prepared_io_slice>&& input_slices,
+                                     char const* caller_tag) noexcept
+{
+  io::detail::defer_destroy_scope const guard;
+  if (input_slices.empty()) { return io::detail::make_value_sender<std::size_t>(0); }
+
+  try {
+    auto const& file = as_kvikio_object(obj, &owner, caller_tag);
+    auto keepalive   = owner.shared_from_this();
+    auto file_owner  = file.shared_from_this();
+
+    auto* raw = new batch_job();
+    io::detail::source_ref<std::size_t> job(raw, io::detail::adopt_ref);
+    raw->ctx_keepalive          = std::move(keepalive);
+    raw->file_owner             = std::move(file_owner);
+    raw->file_ptr               = &file;
+    raw->gate                   = gate;
+    raw->ctx_closed             = &closed;
+    raw->staging_block_size     = staging_block_size;
+    raw->has_device_staging     = has_device_staging;
+    raw->caller_tag             = caller_tag;
+    raw->defer_host_publication = owner.type() == io_context_type::restful;
+    raw->attribution.ledger     = owner.attribution_ledger();
+    raw->attribution.role       = owner.attribution_role();
+    raw->slices                 = std::move(input_slices);
+    return io::detail::make_source_sender<std::size_t>(std::move(job));
   } catch (...) {
     auto translated = translate_exception(
       std::current_exception(), closed.load(std::memory_order_acquire), caller_tag);
-    if (job != nullptr) {
-      job->promise.set_exception(translated);
-      job->attribution.commit_failure(translated);
-    } else {
-      io_attribution_commit attr{};
-      attr.ledger = owner.attribution_ledger();
-      attr.role   = owner.attribution_role();
-      attr.commit_failure(translated);
-    }
-    // The future is acquired before moving a single input slice.
-    if (!future.valid()) { return reject_mixed_readv(input_slices, std::move(translated)); }
-    fail_unsubmitted_slices(job->slices);
-    fail_unsubmitted_slices(input_slices);
-    return future;
+    io_attribution_commit{owner.attribution_ledger(), owner.attribution_role()}.commit_failure(
+      translated);
+    bool const canceled = is_canceled_error(translated);
+    return reject_mixed_readv(input_slices, std::move(translated), canceled);
   }
 }
 

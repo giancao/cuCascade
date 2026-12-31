@@ -567,26 +567,18 @@ std::size_t rest_ioctx::host_write_io(io_object const& /*obj*/,
   throw not_implemented_error("rest: host_write");
 }
 
-exec::semi_future<std::size_t> rest_ioctx::mixed_writev_async_io(
-  io_object const& /*obj*/, std::vector<prepared_io_slice>&& /*slices*/) noexcept
+bytes_sender rest_ioctx::mixed_writev_async_io(io_object const& obj,
+                                               std::vector<prepared_io_slice>&& slices) noexcept
 {
-  try {
-    throw not_implemented_error("rest: mixed_writev_async");
-  } catch (...) {
-    return exec::make_semi_future<std::size_t>(std::current_exception());
-  }
+  return ioctx::mixed_writev_async_io(obj, std::move(slices));
 }
 
 void rest_ioctx::flush_io(io_object const& /*obj*/) { throw not_implemented_error("rest: flush"); }
 
-exec::semi_future<void> rest_ioctx::flush_async_io(io_object const& /*obj*/,
-                                                   io_priority /*priority*/) noexcept
+done_sender rest_ioctx::flush_async_io(io_object const& /*obj*/, io_priority /*priority*/) noexcept
 {
-  try {
-    throw not_implemented_error("rest: flush_async");
-  } catch (...) {
-    return exec::make_semi_future<void>(exec::try_t<void>(std::current_exception()));
-  }
+  return io::detail::make_error_sender<void>(
+    io::detail::make_error_ptr<not_implemented_error>("rest: flush_async"));
 }
 
 }  // namespace cucascade::io::rest
