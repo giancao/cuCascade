@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include "io/uring/kvikio_test_hooks.hpp"
 #include "log/log_test_utils.hpp"
 #include "loopback_range_server.hpp"
 #include "utils/allocation_counter.hpp"
@@ -692,20 +693,29 @@ TEST_CASE("kvikio_rest_ioctx GPU staging lifecycle, fs_cache, contention warning
     unsigned returns           = 0;
     std::size_t free_on_return = 0;
     auto ctx = kvikio_rest_ioctx::create(1, cfg, os, host_mr, &rm->get_lifetime_domain());
-    kvikio_rest_ioctx::on_staging_release(*ctx, [&]() noexcept {
+    cucascade::exec::invocable<void() noexcept> observer = [&]() noexcept {
       ++returns;
       free_on_return = host_mr->get_available_memory();
-    });
+    };
+    kvikio_rest_ioctx::staging_usage usage;
+    {
+      cucascade::test::scoped_allocation_counter counter;
+      counter.fail_at(1);
+      usage = kvikio_rest_ioctx::staging_usage{*ctx};
+      kvikio_rest_ioctx::on_staging_release(*ctx, std::move(observer));
+    }
     CHECK_THROWS_AS(kvikio_rest_ioctx::on_staging_release(*ctx, []() noexcept {}),
                     std::logic_error);
     ctx->set_attribution_role(io_attribution_role::scan_kvikio);
     CHECK(ctx->host_staging_bytes() == 0);
+    CHECK(usage.bytes() == 0);
     CHECK(host_mr->get_available_memory() == free_before);
 
     {
       auto pressure = host_mr->allocate_multiple_blocks(free_before);
       REQUIRE(pressure);
       CHECK_THROWS_AS(ctx->start(), std::bad_alloc);
+      CHECK(usage.bytes() == 0);
       CHECK(returns == 0);
     }
     ctx->start();
@@ -713,6 +723,7 @@ TEST_CASE("kvikio_rest_ioctx GPU staging lifecycle, fs_cache, contention warning
     CHECK_THROWS_AS(kvikio_rest_ioctx::on_staging_release(*ctx, []() noexcept {}),
                     std::logic_error);
     CHECK(ctx->host_staging_bytes() == planned);
+    CHECK(usage.bytes() == planned);
     CHECK(host_mr->get_available_memory() == free_before - planned);
 
     auto obj    = ctx->open_io_object("s3://bucket/gpu.parquet");
@@ -736,13 +747,18 @@ TEST_CASE("kvikio_rest_ioctx GPU staging lifecycle, fs_cache, contention warning
       }
     } s_guard{stream};
 
-    // Single contiguous pure-device read larger than 1 staging block expands into multiple
-    // physical GET segments in staging_wait, exercising staging reuse & staging_waits.
+    // Exhaust remaining HOST pool blocks so dynamic refill hits POOL_EXHAUSTED and
+    // multi-segment pure-device read exercises local staging reuse & staging_waits.
     auto const before_attr = ctx->attribution_snapshot();
-    REQUIRE(cucascade::io::sync_wait(ctx->device_read_async_io(
-              *obj, 0, obj_bytes, static_cast<std::uint8_t*>(d_buf), ::cuda::stream_ref{stream})) ==
-            obj_bytes);
-    REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+    {
+      auto pressure = host_mr->allocate_multiple_blocks(free_before - planned);
+      REQUIRE(pressure);
+      REQUIRE(
+        cucascade::io::sync_wait(ctx->device_read_async_io(
+          *obj, 0, obj_bytes, static_cast<std::uint8_t*>(d_buf), ::cuda::stream_ref{stream})) ==
+        obj_bytes);
+      REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+    }
 
     std::vector<std::uint8_t> host_verify(obj_bytes, 0);
     REQUIRE(cudaMemcpy(host_verify.data(), d_buf, obj_bytes, cudaMemcpyDeviceToHost) ==
@@ -797,6 +813,7 @@ TEST_CASE("kvikio_rest_ioctx GPU staging lifecycle, fs_cache, contention warning
     ctx.reset();
     CHECK(returns == 1);
     CHECK(free_on_return == free_before);
+    CHECK(usage.bytes() == 0);
   }
 
   // Every borrowed staging block must be returned when kvikio_rest_ioctx is destroyed.
@@ -1107,4 +1124,123 @@ TEST_CASE("kvikio_rest_ioctx B-19 sustained OOM on constructed, closed, and norm
     ctx.reset();
     domain.drain_and_stop();
   }
+}
+
+TEST_CASE("kvikio_rest_ioctx dynamic staging grows, reclaims idle blocks, and retains connections",
+          "[kvikio][rest][io][gpu]")
+{
+  if (!has_cuda_gpu()) { CUCASCADE_SKIP_MISSING_HARDWARE("no CUDA GPU available"); }
+
+  cucascade::io::uring::test_hooks::scoped_kvikio_staging_idle_timeout const idle_guard{50};
+  cucascade::io::uring::test_hooks::reset_kvikio_counters();
+
+  auto rm                       = make_single_gpu_rm(std::size_t{64} << 20);
+  auto* host_mr                 = first_host_mr(*rm);
+  std::size_t const block_bytes = host_mr->get_block_size();
+  std::size_t const obj_bytes   = 6 * block_bytes;
+  auto const free_before        = host_mr->get_available_memory();
+
+  loopback_range_server server{make_payload(obj_bytes)};
+  auto cfg                 = make_fast_rest_config();
+  cfg.staging_budget_bytes = block_bytes;
+  cfg.min_segment_bytes    = block_bytes;
+  cfg.max_segment_bytes    = block_bytes;
+  cfg.max_connections      = 8;
+  cfg.fan_out              = 1;
+  cfg.conn_max_age         = std::chrono::seconds{60};
+  auto const os            = make_os_config(server.endpoint());
+
+  unsigned returns           = 0;
+  std::size_t free_on_return = 0;
+  auto ctx = kvikio_rest_ioctx::create(1, cfg, os, host_mr, &rm->get_lifetime_domain());
+  kvikio_rest_ioctx::staging_usage const usage{*ctx};
+  kvikio_rest_ioctx::on_staging_release(*ctx, [&]() noexcept {
+    ++returns;
+    free_on_return = host_mr->get_available_memory();
+  });
+  CHECK(usage.bytes() == 0);
+
+  ctx->start();
+  CHECK(ctx->host_staging_bytes() == block_bytes);
+  CHECK(usage.bytes() == block_bytes);
+  CHECK(host_mr->get_available_memory() == free_before - block_bytes);
+
+  auto const wait_reclaim = [&](std::chrono::seconds timeout) {
+    auto const deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (ctx->host_staging_bytes() == 0 && usage.bytes() == 0 &&
+          host_mr->get_available_memory() == free_before) {
+        return true;
+      }
+      std::this_thread::sleep_for(5ms);
+    }
+    return ctx->host_staging_bytes() == 0 && usage.bytes() == 0 &&
+           host_mr->get_available_memory() == free_before;
+  };
+
+  REQUIRE(wait_reclaim(5s));
+  CHECK(returns == 0);
+  CHECK(cucascade::io::uring::test_hooks::kvikio_staging_return_calls() >= 1);
+
+  void* d_buf = nullptr;
+  REQUIRE(cudaMalloc(&d_buf, obj_bytes) == cudaSuccess);
+  struct cuda_free_guard {
+    void* p;
+    ~cuda_free_guard()
+    {
+      if (p != nullptr) { std::ignore = cudaFree(p); }
+    }
+  } d_guard{d_buf};
+
+  cudaStream_t stream = nullptr;
+  REQUIRE(cudaStreamCreate(&stream) == cudaSuccess);
+  struct stream_guard {
+    cudaStream_t s;
+    ~stream_guard()
+    {
+      if (s != nullptr) { std::ignore = cudaStreamDestroy(s); }
+    }
+  } s_guard{stream};
+
+  auto obj               = ctx->open_io_object("s3://bucket/dynamic.parquet", obj_bytes);
+  auto const allocs_pre  = cucascade::io::uring::test_hooks::kvikio_staging_alloc_calls();
+  auto const returns_pre = cucascade::io::uring::test_hooks::kvikio_staging_return_calls();
+
+  // Dynamic refill from 0 held blocks grows on demand with zero staging waits.
+  REQUIRE(cucascade::io::sync_wait(ctx->device_read_async_io(
+            *obj, 0, obj_bytes, static_cast<std::uint8_t*>(d_buf), ::cuda::stream_ref{stream})) ==
+          obj_bytes);
+  REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+
+  std::vector<std::uint8_t> verify(obj_bytes, 0);
+  REQUIRE(cudaMemcpy(verify.data(), d_buf, obj_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+  CHECK(holds_bytes(verify.data(), 0, obj_bytes));
+  CHECK(cucascade::io::uring::test_hooks::kvikio_staging_alloc_calls() > allocs_pre);
+  CHECK(ctx->stats().staging_waits == 0);
+
+  auto const conns_after_first = server.accepted_connection_count();
+  REQUIRE(conns_after_first >= 1);
+
+  // Idle reclaim returns all blocks while retaining live keep-alive connections.
+  REQUIRE(wait_reclaim(5s));
+  CHECK(returns == 0);
+  CHECK(cucascade::io::uring::test_hooks::kvikio_staging_return_calls() > returns_pre);
+
+  // Subsequent 1-block pure-device read reuses an existing TCP connection (no new accept).
+  REQUIRE(cucascade::io::sync_wait(ctx->device_read_async_io(
+            *obj, 0, block_bytes, static_cast<std::uint8_t*>(d_buf), ::cuda::stream_ref{stream})) ==
+          block_bytes);
+  REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+  REQUIRE(cudaMemcpy(verify.data(), d_buf, block_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+  CHECK(holds_bytes(verify.data(), 0, block_bytes));
+  CHECK(server.accepted_connection_count() == conns_after_first);
+
+  // Terminal teardown fires observer once after every block is returned.
+  ctx->shutdown();
+  obj.reset();
+  ctx.reset();
+  CHECK(returns == 1);
+  CHECK(free_on_return == free_before);
+  CHECK(usage.bytes() == 0);
+  CHECK(host_mr->get_available_memory() == free_before);
 }

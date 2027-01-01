@@ -121,6 +121,9 @@ std::vector<int> planned_reactor_cpus(std::size_t n_reactors, config const& cfg)
 }
 
 #ifndef CUCASCADE_ENABLE_KVIKIO
+kvikio_rest_ioctx::staging_usage::staging_usage(ioctx const&) noexcept {}
+std::size_t kvikio_rest_ioctx::staging_usage::bytes() const noexcept { return 0; }
+
 void kvikio_rest_ioctx::on_staging_release(ioctx&, exec::invocable<void() noexcept>)
 {
   throw std::invalid_argument("staging release observer: KvikIO is disabled");

@@ -296,12 +296,21 @@ struct staging_plan {
   }
   std::size_t const blocks_per_reactor = cfg.staging_budget_bytes / block_size;
 
+  std::vector<adapter::dynamic_staging_domain_binding> bindings;
+  bindings.push_back(adapter::dynamic_staging_domain_binding{
+    .transport                  = kx::HostStagingTransportKind::HTTP,
+    .device_id                  = -1,
+    .mr                         = nullptr,
+    .block_bytes                = block_size,
+    .initial_blocks_per_reactor = blocks_per_reactor,
+  });
+
   kx::IoContextOptions probe{};
   probe.transport    = kx::TransportPolicy::IO_URING;
   probe.enable_local = false;
   probe.http         = make_base_http_options(n_reactors, cfg, object_store_config{}, nullptr);
-  probe.http->host_staging.block_bytes  = block_size;
-  probe.http->host_staging.budget_bytes = blocks_per_reactor * block_size;
+  probe.host_staging_allocator =
+    std::make_shared<adapter::dynamic_host_staging_allocator>(std::move(bindings));
 
   std::size_t const total_bytes        = kx::IoContext::planned_host_staging_bytes(probe);
   std::size_t const total_blocks       = total_bytes / block_size;
@@ -385,27 +394,34 @@ struct kvikio_footer_lease {
   return shared_byte_span(std::move(lease), view_ptr);
 }
 
-struct staging_owner : adapter::borrowed_staging_owner {
-  using adapter::borrowed_staging_owner::borrowed_staging_owner;
+struct staging_release_guard {
   exec::invocable<void() noexcept> on_release;
-  ~staging_owner() noexcept
+  bool armed{false};
+
+  ~staging_release_guard() noexcept
   {
-    allocation.reset();
-    if (on_release) { on_release(); }
+    if (armed && on_release) { on_release(); }
   }
 };
 
 }  // namespace
 
 struct kvikio_rest_ioctx::impl {
-  exec::invocable<void() noexcept> on_release;
+  // Declared before ctx_owner and allocator_owner so terminal release runs ONLY
+  // after kx::IoContext stops/joins every worker and returns all borrowed blocks.
+  staging_release_guard release;
   adapter::submission_tracker tracker;
   std::shared_ptr<void> authorizer_owner;
+  std::shared_ptr<void> allocator_owner;
   std::shared_ptr<void> ctx_owner;
 
   [[nodiscard]] std::shared_ptr<kx::RequestAuthorizer> authorizer() const noexcept
   {
     return std::static_pointer_cast<kx::RequestAuthorizer>(authorizer_owner);
+  }
+  [[nodiscard]] std::shared_ptr<adapter::dynamic_host_staging_allocator> allocator() const noexcept
+  {
+    return std::static_pointer_cast<adapter::dynamic_host_staging_allocator>(allocator_owner);
   }
   [[nodiscard]] std::shared_ptr<kx::IoContext> ctx() const noexcept
   {
@@ -481,12 +497,25 @@ std::shared_ptr<kvikio_rest_ioctx> kvikio_rest_ioctx::create(
   // eagerly at create() time without borrowing blocks or starting threads.
   auto http_opts = make_base_http_options(n_reactors, cfg, object_store, authorizer);
   http_opts.validate();
-  if (host_mr != nullptr) { std::ignore = compute_staging_plan(n_reactors, cfg, block_size); }
+  std::shared_ptr<adapter::dynamic_host_staging_allocator> allocator;
+  if (host_mr != nullptr) {
+    auto const plan = compute_staging_plan(n_reactors, cfg, block_size);
+    std::vector<adapter::dynamic_staging_domain_binding> bindings;
+    bindings.push_back(adapter::dynamic_staging_domain_binding{
+      .transport                  = kx::HostStagingTransportKind::HTTP,
+      .device_id                  = -1,
+      .mr                         = host_mr,
+      .block_bytes                = block_size,
+      .initial_blocks_per_reactor = plan.blocks_per_reactor,
+    });
+    allocator = std::make_shared<adapter::dynamic_host_staging_allocator>(std::move(bindings));
+  }
 
   bool const has_auth = (authorizer != nullptr);
   auto* raw           = new kvikio_rest_ioctx(
     passkey{}, n_reactors, cfg, object_store, host_mr, block_size, dom, has_auth);
   raw->_impl->authorizer_owner = std::move(authorizer);
+  raw->_impl->allocator_owner  = std::move(allocator);
   return std::shared_ptr<kvikio_rest_ioctx>(raw, &kvikio_rest_ioctx::custom_delete);
 }
 
@@ -537,6 +566,20 @@ void kvikio_rest_ioctx::custom_delete(kvikio_rest_ioctx* ptr) noexcept
   delete ptr;
 }
 
+kvikio_rest_ioctx::staging_usage::staging_usage(ioctx const& context) noexcept
+{
+  if (auto const* self = dynamic_cast<kvikio_rest_ioctx const*>(&context)) {
+    _allocator = self->_impl->allocator_owner;
+  }
+}
+
+std::size_t kvikio_rest_ioctx::staging_usage::bytes() const noexcept
+{
+  auto alloc =
+    std::static_pointer_cast<adapter::dynamic_host_staging_allocator const>(_allocator.lock());
+  return alloc ? alloc->held_bytes() : 0;
+}
+
 void kvikio_rest_ioctx::on_staging_release(ioctx& context,
                                            exec::invocable<void() noexcept> observer)
 {
@@ -546,10 +589,10 @@ void kvikio_rest_ioctx::on_staging_release(ioctx& context,
       "staging release requires a staged KvikIO REST context and observer");
   }
   std::unique_lock lock(self->_lifecycle_mtx);
-  if (self->_state != lifecycle_state::constructed || self->_impl->on_release) {
+  if (self->_state != lifecycle_state::constructed || self->_impl->release.on_release) {
     throw std::logic_error("register the staging release observer once before start");
   }
-  self->_impl->on_release = std::move(observer);
+  self->_impl->release.on_release = std::move(observer);
 }
 
 void kvikio_rest_ioctx::start()
@@ -565,47 +608,17 @@ void kvikio_rest_ioctx::start()
   opts.enable_local = false;
   opts.http = make_base_http_options(_n_reactors, _config, _object_store, _impl->authorizer());
 
-  std::shared_ptr<staging_owner> owner;
-  std::size_t planned_bytes      = 0;
   std::size_t effective_reactors = _n_reactors;
   if (_host_mr != nullptr) {
-    auto const plan    = compute_staging_plan(_n_reactors, _config, _staging_block_size);
-    effective_reactors = plan.effective_reactors;
-    planned_bytes      = plan.total_bytes;
-
-    // Borrow portable pinned blocks once per reactor pool; if constructing
-    // kx::IoContext fails, `owner` automatically returns all blocks and
-    // releases its lifetime_domain borrow.
-    auto alloc = _host_mr->allocate_multiple_blocks(plan.total_bytes);
-    if (alloc == nullptr || alloc->size() < plan.total_blocks) {
-      throw std::runtime_error(
-        "kvikio_rest_ioctx: failed to allocate external HOST staging blocks (" +
-        std::to_string(plan.total_bytes) + " bytes)");
-    }
-
-    auto span_blocks = alloc->get_blocks();
-    std::vector<void*> block_ptrs;
-    block_ptrs.reserve(plan.total_blocks);
-    for (std::size_t i = 0; i < plan.total_blocks; ++i) {
-      block_ptrs.push_back(static_cast<void*>(span_blocks[i]));
-    }
-
-    owner = std::make_shared<staging_owner>(std::move(alloc), _lifetime_domain);
-
-    kx::HostStagingOptions staging{};
-    staging.budget_bytes    = 0;
-    staging.block_bytes     = _staging_block_size;
-    staging.blocks          = std::move(block_ptrs);
-    staging.blocks_owner    = owner;
-    opts.http->host_staging = std::move(staging);
-    // Lock in the resolved reactor count when n_reactors == 0 so KvikIO's
-    // HostStagingPool::from_external sees the exact block count planned above.
+    auto const plan             = compute_staging_plan(_n_reactors, _config, _staging_block_size);
+    effective_reactors          = plan.effective_reactors;
+    opts.host_staging_allocator = _impl->allocator();
     if (_n_reactors == 0 && effective_reactors > 0) {
       opts.http->num_reactors = effective_reactors;
       if (opts.http->fan_out > effective_reactors) { opts.http->fan_out = effective_reactors; }
     }
   } else {
-    // 0-GPU host-only context: zero budget, zero external blocks -> zero CUDA calls.
+    // 0-GPU host-only context: zero budget, zero dynamic allocator -> zero CUDA calls.
     opts.http->host_staging.budget_bytes = 0;
   }
 
@@ -619,18 +632,9 @@ void kvikio_rest_ioctx::start()
                               std::to_string(static_cast<int>(e.code())) + "): " + e.what());
   }
 
-  if (_host_mr != nullptr) {
-    std::size_t const actual = ctx->host_staging_bytes();
-    if (actual != planned_bytes) {
-      throw std::runtime_error(
-        "kvikio_rest_ioctx: host_staging_bytes mismatch (planned=" + std::to_string(planned_bytes) +
-        ", actual=" + std::to_string(actual) + ")");
-    }
-  }
-
-  // Failed starts roll back their provisional charge at the caller. Only a successfully
-  // started pool consumes the registration, so the same wrapper can be retried.
-  if (owner) { owner->on_release = std::move(_impl->on_release); }
+  // Failed starts roll back their provisional charge at the caller and unbind the
+  // allocator inside KvikIO. Only a successfully started context arms terminal release.
+  if (_host_mr != nullptr) { _impl->release.armed = true; }
   _impl->ctx_owner = std::move(ctx);
   _effective_reactors.store(effective_reactors, std::memory_order_release);
   _state = lifecycle_state::running;
@@ -655,9 +659,10 @@ void maybe_warn_staging_contention(kx::IoContext const& ctx,
   std::size_t const reactors   = effective_reactors.load(std::memory_order_acquire);
   CUCASCADE_LOG_WARN(
     "kvikio_rest_ioctx: pure-device HTTP reads experienced {} staging wait(s) across {} H2D "
-    "copies ({} GETs; held pinned staging = {} bytes / {} MiB across {} reactor(s), "
-    "rest::config::staging_budget_bytes = {} bytes / {} MiB per reactor); consider increasing "
-    "rest::config::staging_budget_bytes or enabling fs_cache",
+    "copies ({} GETs; currently held pinned staging = {} bytes / {} MiB across {} reactor(s), "
+    "initial staging_budget_bytes = {} bytes / {} MiB per reactor); shared HOST memory pool was "
+    "exhausted under dynamic staging demand — consider increasing HOST memory capacity or enabling "
+    "fs_cache",
     st.staging_waits,
     st.h2d_copies,
     st.gets,
@@ -731,9 +736,11 @@ bool kvikio_rest_ioctx::supports(std::string_view path) const noexcept
 
 std::size_t kvikio_rest_ioctx::host_staging_bytes() const noexcept
 {
-  std::shared_lock<std::shared_mutex> lock(_lifecycle_mtx);
-  return (_impl != nullptr && _impl->ctx_raw() != nullptr) ? _impl->ctx_raw()->host_staging_bytes()
-                                                           : 0;
+  // create() installs the allocator before publishing the context. Its address is
+  // stable through shutdown, so an owning caller needs no lifecycle lock here.
+  auto const* alloc =
+    static_cast<adapter::dynamic_host_staging_allocator const*>(_impl->allocator_owner.get());
+  return alloc ? alloc->held_bytes() : 0;
 }
 
 transport_stats kvikio_rest_ioctx::stats() const noexcept

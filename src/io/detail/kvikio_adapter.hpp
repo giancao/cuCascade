@@ -37,10 +37,12 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -128,30 +130,53 @@ void forward_kvikio_logs(char const* caller_tag) noexcept;
 
 [[nodiscard]] int current_cuda_device(char const* caller_tag);
 
-/// Borrowed HOST staging block owner whose destruction first returns every block to
-/// its @c fixed_size_host_memory_resource and then releases its borrow count on the
-/// owning @c lifetime_domain (R02).
-struct borrowed_staging_owner {
-  cucascade::memory::fixed_size_host_memory_resource::fixed_multiple_blocks_allocation allocation;
-  cucascade::memory::lifetime_domain* domain{nullptr};
-
-  borrowed_staging_owner(
-    cucascade::memory::fixed_size_host_memory_resource::fixed_multiple_blocks_allocation alloc,
-    cucascade::memory::lifetime_domain* dom) noexcept
-    : allocation(std::move(alloc)), domain(dom)
-  {
-    if (domain != nullptr) { domain->acquire_borrow(); }
-  }
-
-  ~borrowed_staging_owner() noexcept
-  {
-    allocation.reset();
-    if (domain != nullptr) { domain->release_borrow(); }
-  }
-
-  borrowed_staging_owner(borrowed_staging_owner const&)            = delete;
-  borrowed_staging_owner& operator=(borrowed_staging_owner const&) = delete;
+/// Domain binding for @c dynamic_host_staging_allocator mapping one KvikIO
+/// (transport, device_id) staging domain to its backing cuCascade HOST pool.
+struct dynamic_staging_domain_binding {
+  kx::HostStagingTransportKind transport{kx::HostStagingTransportKind::LOCAL};
+  int device_id{-1};
+  cucascade::memory::fixed_size_host_memory_resource* mr{nullptr};
+  std::size_t block_bytes{0};
+  std::size_t initial_blocks_per_reactor{0};
 };
+
+/// Per-IoContext dynamic pinned HOST staging allocator backed directly by
+/// cuCascade's @c fixed_size_host_memory_resource.
+///
+/// The destructor is intentionally trivial and never invokes callbacks or touches
+/// external resources, so non-owning weak readers (e.g. Sirius routing accounting)
+/// can safely read @c held_bytes() under external locks without risk of teardown
+/// deadlocks or use-after-free. Source-pool lifetime and terminal notifications
+/// are owned by the enclosing ioctx / @c lifetime_domain borrow.
+class dynamic_host_staging_allocator final : public kx::HostStagingAllocator {
+ public:
+  explicit dynamic_host_staging_allocator(std::vector<dynamic_staging_domain_binding> bindings);
+  ~dynamic_host_staging_allocator() noexcept override = default;
+
+  [[nodiscard]] kx::HostStagingDomainPlan plan_domain(
+    kx::HostStagingDomainSpec const& domain) const override;
+
+  [[nodiscard]] kx::HostStagingAllocResult allocate_blocks(
+    kx::HostStagingDomainSpec const& domain, std::span<void*> out_blocks) noexcept override;
+
+  void return_blocks(kx::HostStagingDomainSpec const& domain,
+                     std::span<void* const> blocks) noexcept override;
+
+  [[nodiscard]] std::chrono::milliseconds idle_reclaim_timeout() const noexcept override;
+
+ private:
+  [[nodiscard]] dynamic_staging_domain_binding const* find_binding(
+    kx::HostStagingDomainSpec const& domain) const noexcept;
+
+  std::vector<dynamic_staging_domain_binding> _bindings;
+};
+
+/// Internal test-hook controls for dynamic staging counters and idle timeout.
+void set_staging_idle_timeout_override_ms(std::int64_t ms) noexcept;
+[[nodiscard]] std::int64_t staging_idle_timeout_override_ms() noexcept;
+[[nodiscard]] std::uint64_t staging_alloc_call_count() noexcept;
+[[nodiscard]] std::uint64_t staging_return_call_count() noexcept;
+void reset_staging_counters() noexcept;
 
 /// Read-only local or remote io_object backed directly by @c kx::IoObject.
 class kvikio_io_object final : public io_object {

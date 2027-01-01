@@ -31,7 +31,33 @@ namespace cucascade::io::uring::test_hooks {
 /// a worker, submission, or cache-waiter callback frame.
 [[nodiscard]] std::uint64_t kvikio_deferred_destroy_count() noexcept;
 
-/// Reset the deferred-destroy counter (for unit tests).
+/// Number of dynamic staging batch allocation calls forwarded to cuCascade's HOST pool.
+[[nodiscard]] std::uint64_t kvikio_staging_alloc_calls() noexcept;
+
+/// Number of dynamic staging batch return calls forwarded to cuCascade's HOST pool.
+[[nodiscard]] std::uint64_t kvikio_staging_return_calls() noexcept;
+
+/// Override the dynamic staging per-reactor idle reclaim timeout in milliseconds
+/// (0 restores the production 10 s default).
+void set_kvikio_staging_idle_timeout_ms(std::int64_t ms) noexcept;
+[[nodiscard]] std::int64_t kvikio_staging_idle_timeout_ms() noexcept;
+
+struct scoped_kvikio_staging_idle_timeout {
+  std::int64_t prev{0};
+
+  explicit scoped_kvikio_staging_idle_timeout(std::int64_t ms) noexcept
+    : prev(kvikio_staging_idle_timeout_ms())
+  {
+    set_kvikio_staging_idle_timeout_ms(ms);
+  }
+
+  ~scoped_kvikio_staging_idle_timeout() noexcept { set_kvikio_staging_idle_timeout_ms(prev); }
+
+  scoped_kvikio_staging_idle_timeout(scoped_kvikio_staging_idle_timeout const&)            = delete;
+  scoped_kvikio_staging_idle_timeout& operator=(scoped_kvikio_staging_idle_timeout const&) = delete;
+};
+
+/// Reset the deferred-destroy and dynamic staging telemetry counters (for unit tests).
 void reset_kvikio_counters() noexcept;
 
 }  // namespace cucascade::io::uring::test_hooks

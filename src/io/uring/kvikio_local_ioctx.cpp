@@ -83,13 +83,11 @@ kvikio_local_ioctx::kvikio_local_ioctx(passkey,
                                        config const& cfg,
                                        std::size_t staging_block_size,
                                        bool has_device_staging,
-                                       std::size_t planned_staging_bytes,
                                        cucascade::memory::lifetime_domain* domain,
                                        std::unique_ptr<impl> pimpl)
   : _config(cfg),
     _staging_block_size(staging_block_size),
     _has_device_staging(has_device_staging),
-    _planned_staging_bytes(planned_staging_bytes),
     _lifetime_domain(domain),
     _impl(std::move(pimpl))
 {
@@ -167,12 +165,12 @@ std::shared_ptr<kvikio_local_ioctx> kvikio_local_ioctx::create(
   // 0-GPU host-only context: zero budget and no external blocks -> zero CUDA calls (R09).
   opts.host_staging.budget_bytes = 0;
 
-  std::size_t const planned = kx::IoContext::planned_host_staging_bytes(opts);
-  auto pimpl                = std::make_unique<impl>();
-  pimpl->ctx_owner          = std::make_shared<kx::IoContext>(std::move(opts));
+  std::ignore      = kx::IoContext::planned_host_staging_bytes(opts);
+  auto pimpl       = std::make_unique<impl>();
+  pimpl->ctx_owner = std::make_shared<kx::IoContext>(std::move(opts));
 
   auto* raw = new kvikio_local_ioctx(
-    passkey{}, cfg, block_size, /*has_device_staging=*/false, planned, dom, std::move(pimpl));
+    passkey{}, cfg, block_size, /*has_device_staging=*/false, dom, std::move(pimpl));
   return std::shared_ptr<kvikio_local_ioctx>(raw, &kvikio_local_ioctx::custom_delete);
 }
 
@@ -193,9 +191,15 @@ std::shared_ptr<kvikio_local_ioctx> kvikio_local_ioctx::create(
 
   cucascade::memory::lifetime_domain* dom = domain;
   std::size_t block_size                  = 0;
-  for (auto const& group : groups) {
+  for (std::size_t i = 0; i < groups.size(); ++i) {
+    auto const& group = groups[i];
     if (group.device < 0) {
       throw std::invalid_argument("kvikio_local_ioctx: negative CUDA device id");
+    }
+    for (std::size_t j = 0; j < i; ++j) {
+      if (groups[j].device == group.device) {
+        throw std::invalid_argument("kvikio_local_ioctx: duplicate CUDA device id in groups");
+      }
     }
     if (group.staging_mr == nullptr) {
       throw std::invalid_argument("kvikio_local_ioctx: device group has null staging_mr");
@@ -240,10 +244,12 @@ std::shared_ptr<kvikio_local_ioctx> kvikio_local_ioctx::create(
   if (blocks_per_group > std::numeric_limits<std::size_t>::max() / block_size) {
     throw std::overflow_error("kvikio_local_ioctx: bytes_per_group overflow");
   }
-  std::size_t const bytes_per_group = blocks_per_group * block_size;
   if (readers_per_group > std::numeric_limits<std::size_t>::max() / groups.size()) {
     throw std::overflow_error("kvikio_local_ioctx: num_reactors overflow");
   }
+
+  std::vector<adapter::dynamic_staging_domain_binding> bindings;
+  bindings.reserve(groups.size());
 
   kx::IoContextOptions opts{};
   opts.transport                     = kx::TransportPolicy::IO_URING;
@@ -252,47 +258,43 @@ std::shared_ptr<kvikio_local_ioctx> kvikio_local_ioctx::create(
   opts.io_uring.low_service_interval = cfg.low_service_interval;
   opts.io_uring.use_direct_io        = cfg.use_odirect;
   opts.io_uring.write_split_bytes    = cfg.write_split_bytes;
-  opts.host_staging.budget_bytes     = 0;
-  opts.host_staging.block_bytes      = block_size;
   opts.reactor_groups.reserve(groups.size());
 
   for (auto const& group : groups) {
-    // Borrow external portable HOST blocks; if any later step throws, already-built
-    // shared_ptr<borrowed_staging_owner> instances automatically return all blocks
-    // and release their lifetime_domain borrows.
-    auto alloc = group.staging_mr->allocate_multiple_blocks(bytes_per_group);
-    if (alloc == nullptr || alloc->size() < blocks_per_group) {
-      throw std::runtime_error(
-        "kvikio_local_ioctx: failed to allocate external HOST staging blocks for device " +
-        std::to_string(group.device));
-    }
-
-    auto span_blocks = alloc->get_blocks();
-    std::vector<void*> block_ptrs;
-    block_ptrs.reserve(blocks_per_group);
-    for (std::size_t i = 0; i < blocks_per_group; ++i) {
-      block_ptrs.push_back(static_cast<void*>(span_blocks[i]));
-    }
-
-    auto owner = std::make_shared<adapter::borrowed_staging_owner>(std::move(alloc), dom);
-
-    kx::HostStagingOptions staging{};
-    staging.budget_bytes = 0;
-    staging.block_bytes  = block_size;
-    staging.blocks       = std::move(block_ptrs);
-    staging.blocks_owner = std::move(owner);
+    bindings.push_back(adapter::dynamic_staging_domain_binding{
+      .transport                  = kx::HostStagingTransportKind::LOCAL,
+      .device_id                  = group.device,
+      .mr                         = group.staging_mr,
+      .block_bytes                = block_size,
+      .initial_blocks_per_reactor = slots_per_reader,
+    });
 
     kx::ReactorGroup rg{};
     rg.device_id          = group.device;
     rg.cpus               = adapter::intersect_with_process_affinity(group.cpus, k_tag);
     rg.num_read_reactors  = readers_per_group;
     rg.num_write_reactors = 0;
-    rg.host_staging       = std::move(staging);
     opts.reactor_groups.push_back(std::move(rg));
   }
 
-  std::size_t const planned = kx::IoContext::planned_host_staging_bytes(opts);
-  auto pimpl                = std::make_unique<impl>();
+  opts.host_staging_allocator =
+    std::make_shared<adapter::dynamic_host_staging_allocator>(std::move(bindings));
+
+  std::ignore = kx::IoContext::planned_host_staging_bytes(opts);
+
+  struct scoped_domain_borrow {
+    cucascade::memory::lifetime_domain* domain;
+    explicit scoped_domain_borrow(cucascade::memory::lifetime_domain* d) noexcept : domain(d)
+    {
+      if (domain != nullptr) { domain->acquire_borrow(); }
+    }
+    ~scoped_domain_borrow() noexcept
+    {
+      if (domain != nullptr) { domain->release_borrow(); }
+    }
+  } const init_borrow{dom};
+
+  auto pimpl = std::make_unique<impl>();
   try {
     pimpl->ctx_owner = std::make_shared<kx::IoContext>(std::move(opts));
   } catch (kx::CudaError const& e) {
@@ -303,7 +305,7 @@ std::shared_ptr<kvikio_local_ioctx> kvikio_local_ioctx::create(
   }
 
   auto* raw = new kvikio_local_ioctx(
-    passkey{}, cfg, block_size, /*has_device_staging=*/true, planned, dom, std::move(pimpl));
+    passkey{}, cfg, block_size, /*has_device_staging=*/true, dom, std::move(pimpl));
   return std::shared_ptr<kvikio_local_ioctx>(raw, &kvikio_local_ioctx::custom_delete);
 }
 
@@ -317,14 +319,9 @@ void kvikio_local_ioctx::start()
   if (_impl == nullptr || _impl->ctx_raw() == nullptr) {
     throw std::logic_error("kvikio_local_ioctx: KvikIO context is null");
   }
-  // Verify planned vs actual host staging bytes (also anchors S1.1.b symbol).
-  std::size_t const actual = _impl->ctx_raw()->host_staging_bytes();
-  if (actual != _planned_staging_bytes) {
-    throw std::runtime_error("kvikio_local_ioctx: host_staging_bytes mismatch (planned=" +
-                             std::to_string(_planned_staging_bytes) +
-                             ", actual=" + std::to_string(actual) + ")");
-  }
-  _state = lifecycle_state::running;
+  // Dynamic staging may legitimately reclaim all blocks to 0 between create() and start().
+  std::ignore = _impl->ctx_raw()->host_staging_bytes();
+  _state      = lifecycle_state::running;
 }
 
 void kvikio_local_ioctx::shutdown() noexcept
@@ -517,7 +514,28 @@ std::exception_ptr translate_exception(std::exception_ptr error) noexcept
 
 std::uint64_t kvikio_deferred_destroy_count() noexcept { return adapter::deferred_destroy_count(); }
 
-void reset_kvikio_counters() noexcept { adapter::reset_deferred_destroy_count(); }
+std::uint64_t kvikio_staging_alloc_calls() noexcept { return adapter::staging_alloc_call_count(); }
+
+std::uint64_t kvikio_staging_return_calls() noexcept
+{
+  return adapter::staging_return_call_count();
+}
+
+void set_kvikio_staging_idle_timeout_ms(std::int64_t ms) noexcept
+{
+  adapter::set_staging_idle_timeout_override_ms(ms);
+}
+
+std::int64_t kvikio_staging_idle_timeout_ms() noexcept
+{
+  return adapter::staging_idle_timeout_override_ms();
+}
+
+void reset_kvikio_counters() noexcept
+{
+  adapter::reset_deferred_destroy_count();
+  adapter::reset_staging_counters();
+}
 
 }  // namespace test_hooks
 

@@ -184,7 +184,6 @@ class kvikio_local_ioctx final : public ioctx {
                      config const& cfg,
                      std::size_t staging_block_size,
                      bool has_device_staging,
-                     std::size_t planned_staging_bytes,
                      cucascade::memory::lifetime_domain* domain,
                      std::unique_ptr<impl> pimpl);
 
@@ -195,7 +194,6 @@ class kvikio_local_ioctx final : public ioctx {
   config _config{};
   std::size_t _staging_block_size{0};
   bool _has_device_staging{false};
-  std::size_t _planned_staging_bytes{0};
   cucascade::memory::lifetime_domain* _lifetime_domain{nullptr};
   destroy_node _destroy_node{};
   close_node _close_node{};

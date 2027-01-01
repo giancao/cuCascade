@@ -1176,7 +1176,7 @@ TEST_CASE("kvikio_local_ioctx GPU factory binds and validates lifetime_domain ow
     // Pass domain = nullptr: must bind to rm->get_lifetime_domain(), never fallback().
     auto ctx = kvikio_local_ioctx::create(groups, 1, cfg, nullptr);
     ctx->start();
-    CHECK(rm->get_lifetime_domain().active_borrows() >= 2);
+    CHECK(rm->get_lifetime_domain().active_borrows() == 1);
     CHECK(cucascade::memory::lifetime_domain::fallback().active_borrows() == fallback_before);
 
     // Trigger deferred self-destruction from a worker callback and immediately
@@ -1305,7 +1305,7 @@ TEST_CASE("kvikio_local_ioctx GPU factory binds and validates lifetime_domain ow
     {
       auto ctx = kvikio_local_ioctx::create(groups, 1, cfg, &explicit_domain);
       ctx->start();
-      CHECK(explicit_domain.active_borrows() >= 2);
+      CHECK(explicit_domain.active_borrows() == 1);
       ctx->shutdown();
     }
     explicit_domain.drain_and_stop();
@@ -1404,4 +1404,82 @@ TEST_CASE(
     }
     ctx->shutdown();
   }
+}
+
+TEST_CASE(
+  "kvikio_local_ioctx dynamic staging reclaims idle blocks, refills on demand, and hits cache",
+  "[kvikio][uring][io][gpu]")
+{
+  using namespace std::chrono_literals;
+  if (!has_cuda_gpu()) { SKIP("no CUDA GPU available"); }
+
+  cucascade::io::uring::test_hooks::scoped_kvikio_staging_idle_timeout const idle_guard{50};
+  cucascade::io::uring::test_hooks::reset_kvikio_counters();
+
+  auto rm                = make_single_gpu_rm(/*portable_host=*/true);
+  auto* mr               = first_host_mr(*rm);
+  auto const block_bytes = mr->get_block_size();
+  auto const free_before = mr->get_available_memory();
+  cucascade::io::uring::config cfg{};
+
+  // Duplicate device IDs in device groups are rejected.
+  std::vector<kvikio_local_ioctx::device_group> dup_groups{{0, {}, mr}, {0, {}, mr}};
+  CHECK_THROWS_AS(kvikio_local_ioctx::create(dup_groups, 1, cfg), std::invalid_argument);
+  CHECK(mr->get_available_memory() == free_before);
+
+  std::vector<kvikio_local_ioctx::device_group> groups{{0, {}, mr}};
+  auto ctx = kvikio_local_ioctx::create(groups, 2, cfg, &rm->get_lifetime_domain());
+  ctx->start();
+  CHECK(ctx->host_staging_bytes() > 0);
+  CHECK(mr->get_available_memory() == free_before - ctx->host_staging_bytes());
+
+  auto const wait_reclaim = [&](std::chrono::seconds timeout) {
+    auto const deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (ctx->host_staging_bytes() == 0 && mr->get_available_memory() == free_before) {
+        return true;
+      }
+      std::this_thread::sleep_for(5ms);
+    }
+    return ctx->host_staging_bytes() == 0 && mr->get_available_memory() == free_before;
+  };
+
+  REQUIRE(wait_reclaim(5s));
+  CHECK(cucascade::io::uring::test_hooks::kvikio_staging_return_calls() >= 1);
+
+  auto const read_bytes = 2 * block_bytes;
+  scratch_file const file{read_bytes};
+  auto obj = ctx->open_io_object(file.path);
+  rmm::cuda_stream stream;
+  rmm::device_buffer dst(read_bytes, stream);
+
+  auto const allocs_before_refill = cucascade::io::uring::test_hooks::kvikio_staging_alloc_calls();
+  REQUIRE(cucascade::io::sync_wait(ctx->device_read_async_io(
+            *obj, 0, read_bytes, static_cast<std::uint8_t*>(dst.data()), stream)) == read_bytes);
+  stream.synchronize();
+  std::vector<std::uint8_t> verify(read_bytes, 0);
+  REQUIRE(cudaMemcpy(verify.data(), dst.data(), read_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+  CHECK(holds_bytes(verify.data(), 0, read_bytes));
+  CHECK(cucascade::io::uring::test_hooks::kvikio_staging_alloc_calls() > allocs_before_refill);
+
+  // Subsequent single-block read on a warm 1-reactor context hits cache with zero upstream calls.
+  ctx->shutdown();
+  obj.reset();
+  ctx.reset();
+  CHECK(mr->get_available_memory() == free_before);
+
+  {
+    cucascade::io::uring::test_hooks::scoped_kvikio_staging_idle_timeout const long_idle{60000};
+    auto warm_ctx = kvikio_local_ioctx::create(groups, 1, cfg, &rm->get_lifetime_domain());
+    warm_ctx->start();
+    auto warm_obj          = warm_ctx->open_io_object(file.path);
+    auto const allocs_warm = cucascade::io::uring::test_hooks::kvikio_staging_alloc_calls();
+    REQUIRE(cucascade::io::sync_wait(warm_ctx->device_read_async_io(
+              *warm_obj, 0, block_bytes, static_cast<std::uint8_t*>(dst.data()), stream)) ==
+            block_bytes);
+    stream.synchronize();
+    CHECK(cucascade::io::uring::test_hooks::kvikio_staging_alloc_calls() == allocs_warm);
+    warm_ctx->shutdown();
+  }
+  CHECK(mr->get_available_memory() == free_before);
 }

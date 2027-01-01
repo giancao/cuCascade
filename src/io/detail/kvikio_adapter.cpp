@@ -32,12 +32,15 @@
 #include <kvikio/experimental/http_options.hpp>
 #include <kvikio/logger.hpp>
 
+#include <rmm/error.hpp>
+
 #include <sched.h>
 #include <stdexec/execution.hpp>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -60,6 +63,9 @@ namespace cucascade::io::detail::kvikio_adapter {
 namespace {
 
 std::atomic<std::uint64_t> g_deferred_destroy_count{0};
+std::atomic<std::uint64_t> g_staging_alloc_calls{0};
+std::atomic<std::uint64_t> g_staging_return_calls{0};
+std::atomic<std::int64_t> g_staging_idle_timeout_override_ms{0};
 
 void forward_record(int lvl, char const* message)
 {
@@ -1189,6 +1195,127 @@ std::uint64_t deferred_destroy_count() noexcept
 void reset_deferred_destroy_count() noexcept
 {
   g_deferred_destroy_count.store(0, std::memory_order_release);
+}
+
+dynamic_host_staging_allocator::dynamic_host_staging_allocator(
+  std::vector<dynamic_staging_domain_binding> bindings)
+  : _bindings(std::move(bindings))
+{
+}
+
+dynamic_staging_domain_binding const* dynamic_host_staging_allocator::find_binding(
+  kx::HostStagingDomainSpec const& domain) const noexcept
+{
+  for (auto const& binding : _bindings) {
+    if (binding.transport == domain.transport && binding.device_id == domain.device_id) {
+      return &binding;
+    }
+  }
+  return nullptr;
+}
+
+kx::HostStagingDomainPlan dynamic_host_staging_allocator::plan_domain(
+  kx::HostStagingDomainSpec const& domain) const
+{
+  auto const* binding = find_binding(domain);
+  if (binding == nullptr) { return kx::HostStagingDomainPlan{.enabled = false}; }
+  return kx::HostStagingDomainPlan{
+    .enabled                    = true,
+    .block_bytes                = binding->block_bytes,
+    .initial_blocks_per_reactor = binding->initial_blocks_per_reactor,
+  };
+}
+
+kx::HostStagingAllocResult dynamic_host_staging_allocator::allocate_blocks(
+  kx::HostStagingDomainSpec const& domain, std::span<void*> out_blocks) noexcept
+{
+  if (out_blocks.empty()) { return {kx::HostStagingAllocStatus::OK, nullptr}; }
+  auto const* binding = find_binding(domain);
+  if (binding == nullptr || binding->mr == nullptr || binding->block_bytes == 0) {
+    return {kx::HostStagingAllocStatus::ERROR, io::detail::make_error_ptr_from([] {
+              return std::invalid_argument(
+                "dynamic_host_staging_allocator: unknown or unbound staging domain");
+            })};
+  }
+  if (out_blocks.size() > std::numeric_limits<std::size_t>::max() / binding->block_bytes) {
+    return {kx::HostStagingAllocStatus::ERROR, io::detail::make_error_ptr_from([] {
+              return std::overflow_error("dynamic_host_staging_allocator: byte count overflow");
+            })};
+  }
+  g_staging_alloc_calls.fetch_add(1, std::memory_order_relaxed);
+  std::size_t const bytes = out_blocks.size() * binding->block_bytes;
+  try {
+    auto alloc = binding->mr->allocate_multiple_blocks(bytes);
+    if (alloc == nullptr || alloc->size() < out_blocks.size()) {
+      return {kx::HostStagingAllocStatus::POOL_EXHAUSTED, io::detail::make_error_ptr_from([bytes] {
+                return rmm::out_of_memory(
+                  "dynamic_host_staging_allocator: insufficient HOST staging blocks (" +
+                  std::to_string(bytes) + " bytes)");
+              })};
+    }
+    if (alloc->size() > out_blocks.size()) { alloc->trim_to(bytes); }
+    auto blocks = alloc->release_blocks();
+    for (std::size_t i = 0; i < out_blocks.size(); ++i) {
+      out_blocks[i] = static_cast<void*>(blocks[i]);
+    }
+    return {kx::HostStagingAllocStatus::OK, nullptr};
+  } catch (rmm::out_of_memory const&) {
+    return {kx::HostStagingAllocStatus::POOL_EXHAUSTED, std::current_exception()};
+  } catch (...) {
+    return {kx::HostStagingAllocStatus::ERROR, std::current_exception()};
+  }
+}
+
+void dynamic_host_staging_allocator::return_blocks(kx::HostStagingDomainSpec const& domain,
+                                                   std::span<void* const> blocks) noexcept
+{
+  if (blocks.empty()) { return; }
+  auto const* binding = find_binding(domain);
+  if (binding == nullptr || binding->mr == nullptr) { return; }
+  g_staging_return_calls.fetch_add(1, std::memory_order_relaxed);
+  std::array<std::byte*, 64> chunk{};
+  std::size_t offset = 0;
+  while (offset < blocks.size()) {
+    std::size_t const n = std::min(chunk.size(), blocks.size() - offset);
+    for (std::size_t i = 0; i < n; ++i) {
+      chunk[i] = static_cast<std::byte*>(blocks[offset + i]);
+    }
+    binding->mr->return_blocks(std::span<std::byte* const>{chunk.data(), n});
+    offset += n;
+  }
+}
+
+std::chrono::milliseconds dynamic_host_staging_allocator::idle_reclaim_timeout() const noexcept
+{
+  auto const override_ms = g_staging_idle_timeout_override_ms.load(std::memory_order_acquire);
+  if (override_ms > 0) { return std::chrono::milliseconds{override_ms}; }
+  return kx::HostStagingAllocator::idle_reclaim_timeout();
+}
+
+void set_staging_idle_timeout_override_ms(std::int64_t ms) noexcept
+{
+  g_staging_idle_timeout_override_ms.store(ms > 0 ? ms : 0, std::memory_order_release);
+}
+
+std::int64_t staging_idle_timeout_override_ms() noexcept
+{
+  return g_staging_idle_timeout_override_ms.load(std::memory_order_acquire);
+}
+
+std::uint64_t staging_alloc_call_count() noexcept
+{
+  return g_staging_alloc_calls.load(std::memory_order_acquire);
+}
+
+std::uint64_t staging_return_call_count() noexcept
+{
+  return g_staging_return_calls.load(std::memory_order_acquire);
+}
+
+void reset_staging_counters() noexcept
+{
+  g_staging_alloc_calls.store(0, std::memory_order_release);
+  g_staging_return_calls.store(0, std::memory_order_release);
 }
 
 }  // namespace cucascade::io::detail::kvikio_adapter
