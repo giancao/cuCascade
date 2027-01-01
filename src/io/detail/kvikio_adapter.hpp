@@ -164,12 +164,23 @@ class dynamic_host_staging_allocator final : public kx::HostStagingAllocator {
 
   [[nodiscard]] std::chrono::milliseconds idle_reclaim_timeout() const noexcept override;
 
+  [[nodiscard]] bool should_reclaim_idle(
+    kx::HostStagingDomainSpec const& domain) const noexcept override;
+
+  [[nodiscard]] std::chrono::milliseconds pressure_idle_reclaim_timeout() const noexcept override;
+
+  void set_pressure_threshold_fraction(double fraction) noexcept;
+
  private:
   [[nodiscard]] dynamic_staging_domain_binding const* find_binding(
     kx::HostStagingDomainSpec const& domain) const noexcept;
 
   std::vector<dynamic_staging_domain_binding> _bindings;
+  std::atomic<double> _pressure_threshold_fraction{0.75};
 };
+
+[[nodiscard]] host_staging_stats to_cucascade_staging_stats(
+  kx::HostStagingStats const& src) noexcept;
 
 /// Internal test-hook controls for dynamic staging counters and idle timeout.
 void set_staging_idle_timeout_override_ms(std::int64_t ms) noexcept;

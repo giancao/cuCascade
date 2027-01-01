@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include "io/cache/controlled_reactor.hpp"
 #include "io/uring/kvikio_test_hooks.hpp"
 #include "log/log_test_utils.hpp"
 #include "loopback_range_server.hpp"
@@ -62,6 +63,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <semaphore>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -165,7 +167,9 @@ static_assert(!bypasses_factory<kvikio_rest_ioctx>);
 }
 
 [[nodiscard]] std::unique_ptr<cucascade::memory::memory_reservation_manager> make_single_gpu_rm(
-  std::size_t host_capacity = std::size_t{256} << 20, bool portable = true)
+  std::size_t host_capacity   = std::size_t{256} << 20,
+  bool portable               = true,
+  double reservation_fraction = 1.0)
 {
   cucascade::memory::reservation_manager_configurator builder;
   builder.set_number_of_gpus(1)
@@ -174,7 +178,7 @@ static_assert(!bypasses_factory<kvikio_rest_ioctx>);
     .set_gpu_memory_resource_factory(cucascade::test::make_shared_current_device_resource)
     .set_per_numa_region_capacity(host_capacity)
     .use_gpu_id_as_host_id()
-    .set_reservation_fraction_per_numa_region(1.0)
+    .set_reservation_fraction_per_numa_region(reservation_fraction)
     .set_host_portability(portable);
   return std::make_unique<cucascade::memory::memory_reservation_manager>(builder.build());
 }
@@ -1243,4 +1247,251 @@ TEST_CASE("kvikio_rest_ioctx dynamic staging grows, reclaims idle blocks, and re
   CHECK(free_on_return == free_before);
   CHECK(usage.bytes() == 0);
   CHECK(host_mr->get_available_memory() == free_before);
+}
+
+TEST_CASE(
+  "kvikio_rest_ioctx pressure-aware idle staging reclaim, explicit reclaim, and fs_cache "
+  "eviction avoidance",
+  "[kvikio][rest][io][gpu][cache]")
+{
+  if (!has_cuda_gpu()) { SKIP("no CUDA GPU available"); }
+
+  // Keep the normal idle timeout very long so only explicit or pressure reclaim can fire.
+  cucascade::io::uring::test_hooks::scoped_kvikio_staging_idle_timeout const long_idle{60000};
+
+  constexpr std::size_t k_host_cap = std::size_t{20} << 20;
+  auto rm       = make_single_gpu_rm(k_host_cap, /*portable=*/true, /*reservation_fraction=*/0.85);
+  auto* host_mr = first_host_mr(*rm);
+  auto const block_bytes = host_mr->get_block_size();
+  REQUIRE(block_bytes == (std::size_t{1} << 20));
+  auto const free_before = host_mr->get_available_memory();
+
+  std::size_t const obj_bytes = 6 * block_bytes;
+  loopback_range_server server{make_payload(obj_bytes)};
+  auto cfg                 = make_fast_rest_config();
+  cfg.staging_budget_bytes = 2 * block_bytes;
+  cfg.min_segment_bytes    = block_bytes;
+  cfg.max_segment_bytes    = block_bytes;
+  cfg.max_connections      = 4;
+  cfg.fan_out              = 1;
+  auto const os            = make_os_config(server.endpoint());
+
+  auto ctx = kvikio_rest_ioctx::create(1, cfg, os, host_mr, &rm->get_lifetime_domain());
+  ctx->start();
+  REQUIRE(ctx->host_staging_bytes() == 2 * block_bytes);
+
+  auto const wait_reclaimed = [&](std::uint64_t previous) {
+    auto const deadline = std::chrono::steady_clock::now() + 3s;
+    while (ctx->staging_stats().pressure_reclaim_events <= previous &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(5ms);
+    }
+    return ctx->staging_stats().pressure_reclaim_events > previous &&
+           ctx->host_staging_bytes() == 0;
+  };
+
+  SECTION("a zero cache budget uses the minimum pressure threshold")
+  {
+    cucascade::io::cache::config zero{};
+    zero.min_prefetching_budget_fraction = 0.0;
+    zero.eviction_threshold_fraction     = 0.0;
+    ctx->initialize_cache(*rm, zero, nullptr);
+    REQUIRE(ctx->cache() != nullptr);
+    REQUIRE(wait_reclaimed(0));
+    CHECK(ctx->cache()->counters().staging_reclaim_nudges == 0);
+  }
+
+  SECTION("explicit pressure reaches staging even with dispose-on-idle caching")
+  {
+    cucascade::io::cache::config idle{};
+    idle.dispose_on_idle = true;
+    ctx->initialize_cache(*rm, idle, nullptr);
+    REQUIRE(ctx->cache() != nullptr);
+    ctx->cache()->evict(1);
+    auto const deadline = std::chrono::steady_clock::now() + 3s;
+    while (ctx->cache()->counters().staging_reclaim_nudges == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(5ms);
+    }
+    REQUIRE(wait_reclaimed(0));
+    CHECK(ctx->cache()->counters().staging_reclaim_nudges == 1);
+  }
+
+  SECTION("explicit, calibrated and cache-triggered reclaim")
+  {
+    // 1. Explicit reclaim_idle_staging() drains idle blocks immediately under a 60 s idle timeout.
+    REQUIRE(ctx->reclaim_idle_staging());
+    REQUIRE(wait_reclaimed(0));
+    {
+      auto const st = ctx->staging_stats();
+      CHECK(st.held_bytes == 0);
+      CHECK(st.peak_held_bytes >= 2 * block_bytes);
+      CHECK(st.pressure_reclaim_events >= 1);
+      CHECK(st.reclaimed_bytes >= 2 * block_bytes);
+    }
+
+    // 20 MiB * 0.85 reservation limit * 0.50 threshold rounds down to an 8 MiB budget.
+    // Auto-calibration must trigger at 7.6 MiB. Using the physical limit would give 9.5 MiB.
+    cucascade::io::cache::config cache_cfg{};
+    cache_cfg.min_prefetching_budget_fraction = 0.0;
+    cache_cfg.eviction_threshold_fraction     = 0.50;
+    cache_cfg.eviction_batch_fraction         = 0.50;
+    ctx->initialize_cache(*rm, cache_cfg, /*topology_index=*/nullptr);
+    REQUIRE(ctx->cache() != nullptr);
+    REQUIRE(ctx->cache()->is_armed());
+
+    void* d_buf = nullptr;
+    REQUIRE(cudaMalloc(&d_buf, 2 * block_bytes) == cudaSuccess);
+    struct cuda_free_guard {
+      void* p;
+      ~cuda_free_guard()
+      {
+        if (p != nullptr) { std::ignore = cudaFree(p); }
+      }
+    } d_guard{d_buf};
+
+    cudaStream_t stream = nullptr;
+    REQUIRE(cudaStreamCreate(&stream) == cudaSuccess);
+    struct stream_guard {
+      cudaStream_t s;
+      ~stream_guard()
+      {
+        if (s != nullptr) { std::ignore = cudaStreamDestroy(s); }
+      }
+    } s_guard{stream};
+
+    auto obj = ctx->open_io_object("s3://bucket/pressure.parquet", obj_bytes);
+
+    // 2. Proactive pressure reclaim (Layer 1): refill 2 MiB staging, then occupy 6 MiB externally
+    //    so total HOST usage (8 MiB) crosses the auto-calibrated 7.6 MiB threshold.
+    REQUIRE(
+      cucascade::io::sync_wait(ctx->device_read_async_io(
+        *obj, 0, 2 * block_bytes, static_cast<std::uint8_t*>(d_buf), ::cuda::stream_ref{stream})) ==
+      2 * block_bytes);
+    REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+    REQUIRE(ctx->host_staging_bytes() >= block_bytes);
+    auto const pressure_before = ctx->staging_stats().pressure_reclaim_events;
+    {
+      auto ext = host_mr->allocate_multiple_blocks(6 * block_bytes);
+      REQUIRE(wait_reclaimed(pressure_before));
+      CHECK(ctx->staging_stats().pressure_reclaim_events > pressure_before);
+    }
+
+    // 3. Active fs_cache eviction avoidance (Layer 2): disable proactive threshold (0.95) so only
+    //    fs_cache::evict_loop's explicit reclaim_idle_staging() nudge can relieve pressure.
+    ctx->set_staging_pressure_threshold(0.95);
+    REQUIRE(
+      cucascade::io::sync_wait(ctx->device_read_async_io(
+        *obj, 0, 2 * block_bytes, static_cast<std::uint8_t*>(d_buf), ::cuda::stream_ref{stream})) ==
+      2 * block_bytes);
+    REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+    std::size_t const held_before_cache = ctx->host_staging_bytes();
+    REQUIRE(held_before_cache >= block_bytes);
+
+    // Populate 4 MiB into fs_cache and drop the reader so chunks are eligible for eviction.
+    auto admission =
+      std::make_shared<cucascade::io::column_admission>(cucascade::io::column_admission_config{
+        .budget_bytes = 6 * block_bytes, .chunk_bytes = block_bytes, .min_chunk_bytes = 1});
+    {
+      cucascade::io::advising_reader reader{ctx, obj, admission};
+      std::vector<std::uint8_t> h_buf(4 * block_bytes, 0);
+      REQUIRE(reader.host_read(0, 4 * block_bytes, h_buf.data()) == 4 * block_bytes);
+    }
+    REQUIRE(ctx->cache()->claimed_bytes() == 4 * block_bytes);
+
+    // The eviction request is enqueued before the fifth chunk is allocated. Cross the
+    // threshold before enqueue so a fast evictor sees pressure in either order.
+    REQUIRE(held_before_cache == 2 * block_bytes);
+    auto const before_nudge = ctx->staging_stats().pressure_reclaim_events;
+    {
+      auto ext = host_mr->allocate_multiple_blocks(3 * block_bytes);
+      {
+        cucascade::io::advising_reader wake_reader{ctx, obj, admission};
+        std::vector<std::uint8_t> h_tail(block_bytes, 0);
+        REQUIRE(wake_reader.host_read(5 * block_bytes, block_bytes, h_tail.data()) == block_bytes);
+      }
+      REQUIRE(wait_reclaimed(before_nudge));
+      auto const deadline = std::chrono::steady_clock::now() + 2s;
+      while (ctx->cache()->counters().evictions_avoided_by_staging_reclaim == 0 &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(5ms);
+      }
+      auto const c = ctx->cache()->counters();
+      CHECK(c.staging_reclaim_nudges >= 1);
+      CHECK(c.evictions_avoided_by_staging_reclaim >= 1);
+      CHECK(c.evictions == 0);
+      CHECK(c.evictions_with_staging_held == 0);
+      CHECK(c.peak_staging_bytes_at_eviction == 0);
+      CHECK(ctx->cache()->summary().find("staging_pressure[") != std::string::npos);
+      CHECK(ctx->cache()->claimed_bytes() == 5 * block_bytes);
+    }
+
+    // 4. An explicit eviction cannot wait for a busy device transfer. Keep its
+    // staging leased until the evictor reports one contended sweep.
+    cucascade::test::stream_gate gate{stream};
+    gate.arm();
+    REQUIRE(gate.wait_entered(5s));
+    gate.release_after(10s);
+    auto busy           = cucascade::test::start_sender(ctx->device_read_async_io(
+      *obj, 0, block_bytes, static_cast<std::uint8_t*>(d_buf), ::cuda::stream_ref{stream}));
+    auto const deadline = std::chrono::steady_clock::now() + 3s;
+    while (ctx->host_staging_bytes() == 0 && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    ctx->cache()->evict(1);
+    // The evictor publishes the count and peak independently.
+    auto contended = ctx->cache()->counters();
+    while ((contended.evictions_with_staging_held == 0 ||
+            contended.peak_staging_bytes_at_eviction < block_bytes) &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(5ms);
+      contended = ctx->cache()->counters();
+    }
+    gate.release();
+    REQUIRE(busy.wait_get(10s) == block_bytes);
+    CHECK(contended.evictions_with_staging_held == 1);
+    CHECK(contended.peak_staging_bytes_at_eviction >= block_bytes);
+    ctx->shutdown_cache();
+    ctx->shutdown();
+    obj.reset();
+    ctx.reset();
+    CHECK(host_mr->get_available_memory() == free_before);
+  }
+}
+
+TEST_CASE("cache evictor releases its last backend owner in a deferred scope",
+          "[kvikio][rest][io][gpu][cache]")
+{
+  if (!has_cuda_gpu()) { SKIP("no CUDA GPU available"); }
+  using reactor = cucascade::test::controlled_reactor;
+  struct probe final : cucascade::io::templated_ioctx<reactor> {
+    probe() : templated_ioctx(1, [] { return std::make_unique<reactor>(); }) {}
+    ~probe() override { pre_destroy(); }
+    io_context_type type() const noexcept override { return io_context_type::restful; }
+    bool supports_deferred_destroy() const noexcept override { return true; }
+    std::size_t host_staging_bytes() const noexcept override
+    {
+      entered.release();
+      proceed.try_acquire_for(5s);
+      return 0;
+    }
+    mutable std::binary_semaphore entered{0}, proceed{0};
+  };
+  auto rm = make_single_gpu_rm(std::size_t{20} << 20);
+  std::binary_semaphore released{0};
+  bool deferred = false;
+  // Observe the last release without risking an actual self-join on a failing implementation.
+  probe backend;
+  auto owner = std::shared_ptr<probe>(&backend, [&](probe*) noexcept {
+    deferred = cucascade::io::detail::in_defer_destroy_scope();
+    released.release();
+  });
+  owner->initialize_cache(*rm, {}, nullptr);
+  REQUIRE(owner->cache() != nullptr);
+  owner->cache()->evict(1);
+  REQUIRE(backend.entered.try_acquire_for(3s));
+  owner.reset();
+  backend.proceed.release();
+  REQUIRE(released.try_acquire_for(3s));
+  CHECK(deferred);
 }

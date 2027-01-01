@@ -146,6 +146,10 @@ class kvikio_local_ioctx final : public ioctx {
   /// (0 for a 0-GPU host-only context).
   [[nodiscard]] std::size_t host_staging_bytes() const noexcept override;
 
+  [[nodiscard]] host_staging_stats staging_stats() const noexcept override;
+  bool reclaim_idle_staging() noexcept override;
+  void set_staging_pressure_threshold(double fraction) noexcept override;
+
   [[nodiscard]] std::vector<byte_range> align_and_coalesce(
     std::span<byte_range const> ranges,
     std::optional<std::size_t> alignment = std::nullopt) const noexcept override;

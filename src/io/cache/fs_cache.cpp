@@ -669,7 +669,12 @@ fs_cache::fs_cache(cucascade::memory::memory_reservation_manager& reservation_ma
       std::format("fs_cache: chunk size {} exceeds the {}-byte maximum", _chunk_size, max_bytes));
   }
 
-  _evictor_thread = std::jthread([this](const std::stop_token& st) { evict_loop(st); },
+  // Only a deferred-destroy backend can safely release its last owner on the evictor.
+  // Resolve that capability here, before the owner's derived destructor can start.
+  auto staging_ctx =
+    _io_ctx->supports_deferred_destroy() ? _io_ctx->weak_from_this() : std::weak_ptr<ioctx>{};
+  _evictor_thread = std::jthread([this, staging_ctx = std::move(staging_ctx)](
+                                   const std::stop_token& st) { evict_loop(st, staging_ctx); },
                                  _evictor_stop_source.get_token());
 }
 
@@ -2774,6 +2779,10 @@ fs_cache::counters_snapshot fs_cache::sample_counters() const noexcept
     _counters.h2d.load(std::memory_order_relaxed),
     _counters.misses.load(std::memory_order_relaxed),
     _counters.evictions.load(std::memory_order_relaxed),
+    _counters.staging_reclaim_nudges.load(std::memory_order_relaxed),
+    _counters.evictions_avoided_by_staging_reclaim.load(std::memory_order_relaxed),
+    _counters.evictions_with_staging_held.load(std::memory_order_relaxed),
+    _counters.peak_staging_bytes_at_eviction.load(std::memory_order_relaxed),
   };
 }
 
@@ -2782,7 +2791,7 @@ std::string fs_cache::format_summary(counters_snapshot const& sample,
 {
   // Global totals plus the deltas since the baseline (the last closed
   // reporting interval), reported separately.
-  return std::format(
+  auto out = std::format(
     "fs_cache: "
     "global[reads={} hits={} h2d={} miss={} evictions={}] "
     "last_cycle[reads={} hits={} h2d={} miss={} evictions={}]",
@@ -2796,6 +2805,16 @@ std::string fs_cache::format_summary(counters_snapshot const& sample,
     sample.h2d - baseline.h2d,
     sample.misses - baseline.misses,
     sample.evictions - baseline.evictions);
+  if (sample.staging_reclaim_nudges > 0 || sample.evictions_avoided_by_staging_reclaim > 0 ||
+      sample.evictions_with_staging_held > 0 || sample.peak_staging_bytes_at_eviction > 0) {
+    out += std::format(
+      " staging_pressure[nudges={} avoided={} evict_with_staging={} peak_staging_bytes={}]",
+      sample.staging_reclaim_nudges,
+      sample.evictions_avoided_by_staging_reclaim,
+      sample.evictions_with_staging_held,
+      sample.peak_staging_bytes_at_eviction);
+  }
+  return out;
 }
 
 std::string fs_cache::summary() const
@@ -3112,7 +3131,7 @@ bool fs_cache::prefetch(cache_handle& handle,
   return true;
 }
 
-void fs_cache::evict_loop(const std::stop_token& st)
+void fs_cache::evict_loop(const std::stop_token& st, std::weak_ptr<ioctx> const& staging_ctx)
 {
   // One queued prefetch request plus whether its per-chunk subscriber
   // references have been handed back yet.
@@ -3187,8 +3206,11 @@ void fs_cache::evict_loop(const std::stop_token& st)
     std::ignore = _completion_poll.drain_all();
 
     std::shared_lock generation_lk(*_retire_mtx);
-    std::erase_if(eviction_batch,
-                  [](tracked_request const& er) { return er.req.generation.expired(); });
+    auto const discard_expired = [&] {
+      std::erase_if(eviction_batch,
+                    [](tracked_request const& er) { return er.req.generation.expired(); });
+    };
+    discard_expired();
 
     // Hand back the subscriber reference of every request whose consumer is
     // gone — exactly once, which is what makes the count an accurate reference
@@ -3216,15 +3238,58 @@ void fs_cache::evict_loop(const std::stop_token& st)
       });
     });
 
-    // When disposing on idle we reclaim everything; otherwise we only evict
-    // under memory pressure and stop once enough chunks are free again.  Memory
-    // pressure is scored as outstanding (handed-out) chunks against the pool's
-    // aggregate reserved capacity.
-    bool const should_evict =
-      _cfg.dispose_on_idle || eviction_requested || _pool->should_start_evicting();
-    if (!should_evict) {
-      acknowledge_evictions();
-      continue;
+    // Decide after retiring subscribers. A producer can allocate its next chunk
+    // after enqueue. No later pressure sample may start a sweep that skipped the hint.
+    bool pressure = _pool->should_start_evicting();
+    if (!_cfg.dispose_on_idle && !eviction_requested && !pressure) { continue; }
+
+    // Ask the backend outside the generation lock. Sample the deficit before the hint:
+    // a worker may return every block before reclaim_idle_staging() itself returns.
+    std::size_t staging_held     = 0;
+    bool staging_covered_deficit = false;
+    if ((eviction_requested || !_cfg.dispose_on_idle) && !staging_ctx.expired()) {
+      generation_lk.unlock();
+      {
+        io::detail::defer_destroy_scope const defer_guard;
+        auto ctx          = staging_ctx.lock();
+        auto const before = ctx ? ctx->host_staging_bytes() : 0U;
+        if (before > 0) {
+          auto const usage  = _pool->max_system_wide_usage();
+          auto const budget = _pool->max_allowed_budget_for_prefetching();
+          if (ctx->reclaim_idle_staging()) {
+            _counters.staging_reclaim_nudges.fetch_add(1, std::memory_order_relaxed);
+            // Explicit demand must be serviced even when background pressure subsides.
+            if (!eviction_requested && usage > budget && usage - budget <= before) {
+              auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{5};
+              while (!_shutting_down.load(std::memory_order_acquire) && !st.stop_requested() &&
+                     _pool->should_start_evicting() &&
+                     std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::microseconds{200});
+              }
+            }
+            staging_held = ctx->host_staging_bytes();
+            if (usage > budget && before > staging_held &&
+                before - staging_held >= usage - budget) {
+              staging_covered_deficit = true;
+            }
+          }
+        }
+      }
+      if (_shutting_down || st.stop_requested()) {
+        acknowledge_evictions();
+        break;
+      }
+      generation_lk.lock();
+      // A generation may have retired during the hint or grace period. No raw
+      // chunk pointer collected before the unlock can be used for this sweep.
+      discard_expired();
+      pressure = _pool->should_start_evicting();
+      if (!eviction_requested && !pressure) {
+        if (staging_covered_deficit) {
+          _counters.evictions_avoided_by_staging_reclaim.fetch_add(1, std::memory_order_relaxed);
+        }
+        continue;
+      }
     }
 
     // Under pressure the target is a fraction of what the pool holds; an
@@ -3236,7 +3301,7 @@ void fs_cache::evict_loop(const std::stop_token& st)
     if (_cfg.dispose_on_idle) {
       need = std::numeric_limits<size_t>::max();
     } else {
-      if (_pool->should_start_evicting()) {
+      if (pressure) {
         need = std::max<size_t>(
           1,
           static_cast<size_t>(static_cast<double>(_pool->total_allocated_chunks()) *
@@ -3316,6 +3381,14 @@ void fs_cache::evict_loop(const std::stop_token& st)
     }
 
     generation_lk.unlock();
+
+    // Count one contended sweep only if it actually claimed cache chunks.
+    if (reclaimed > 0 && staging_held > 0) {
+      _counters.evictions_with_staging_held.fetch_add(1, std::memory_order_relaxed);
+      auto peak = _counters.peak_staging_bytes_at_eviction.load(std::memory_order_relaxed);
+      while (staging_held > peak && !_counters.peak_staging_bytes_at_eviction.compare_exchange_weak(
+                                      peak, staging_held, std::memory_order_relaxed)) {}
+    }
 
     // Return each NUMA group to its own arena (origin-safe).
     for (auto& [numa, buffers] : reclaim_by_numa) {

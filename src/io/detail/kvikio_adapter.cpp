@@ -1292,6 +1292,49 @@ std::chrono::milliseconds dynamic_host_staging_allocator::idle_reclaim_timeout()
   return kx::HostStagingAllocator::idle_reclaim_timeout();
 }
 
+bool dynamic_host_staging_allocator::should_reclaim_idle(
+  kx::HostStagingDomainSpec const& domain) const noexcept
+{
+  auto const* binding = find_binding(domain);
+  if (binding == nullptr || binding->mr == nullptr) { return false; }
+  double const threshold = _pressure_threshold_fraction.load(std::memory_order_relaxed);
+  if (!(threshold > 0.0 && threshold < 1.0)) { return false; }
+  std::size_t const allocated = binding->mr->get_total_allocated_bytes();
+  std::size_t const available = binding->mr->get_available_memory();
+  if (allocated > std::numeric_limits<std::size_t>::max() - available) { return true; }
+  std::size_t const capacity = allocated + available;
+  if (capacity == 0) { return false; }
+  return static_cast<double>(allocated) >= static_cast<double>(capacity) * threshold;
+}
+
+std::chrono::milliseconds dynamic_host_staging_allocator::pressure_idle_reclaim_timeout()
+  const noexcept
+{
+  auto const override_ms = g_staging_idle_timeout_override_ms.load(std::memory_order_acquire);
+  if (override_ms > 0) {
+    return std::min(std::chrono::milliseconds{override_ms},
+                    kx::HostStagingAllocator::pressure_idle_reclaim_timeout());
+  }
+  return kx::HostStagingAllocator::pressure_idle_reclaim_timeout();
+}
+
+void dynamic_host_staging_allocator::set_pressure_threshold_fraction(double fraction) noexcept
+{
+  if (!(fraction > 0.0 && fraction < 1.0)) { return; }
+  _pressure_threshold_fraction.store(std::clamp(fraction, 0.05, 0.95), std::memory_order_relaxed);
+}
+
+host_staging_stats to_cucascade_staging_stats(kx::HostStagingStats const& src) noexcept
+{
+  return host_staging_stats{
+    .held_bytes              = src.held_bytes,
+    .peak_held_bytes         = src.peak_held_bytes,
+    .idle_reclaim_events     = src.idle_reclaim_events,
+    .pressure_reclaim_events = src.pressure_reclaim_events,
+    .reclaimed_bytes         = src.reclaimed_bytes,
+  };
+}
+
 void set_staging_idle_timeout_override_ms(std::int64_t ms) noexcept
 {
   g_staging_idle_timeout_override_ms.store(ms > 0 ? ms : 0, std::memory_order_release);

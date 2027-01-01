@@ -1479,6 +1479,19 @@ TEST_CASE(
             block_bytes);
     stream.synchronize();
     CHECK(cucascade::io::uring::test_hooks::kvikio_staging_alloc_calls() == allocs_warm);
+    REQUIRE(warm_ctx->host_staging_bytes() > 0);
+    REQUIRE(warm_ctx->reclaim_idle_staging());
+    auto const deadline = std::chrono::steady_clock::now() + 3s;
+    while (warm_ctx->staging_stats().pressure_reclaim_events == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(5ms);
+    }
+    CHECK(warm_ctx->host_staging_bytes() == 0);
+    auto const st = warm_ctx->staging_stats();
+    CHECK(st.held_bytes == 0);
+    CHECK(st.peak_held_bytes > 0);
+    CHECK(st.pressure_reclaim_events >= 1);
+    CHECK(st.reclaimed_bytes > 0);
     warm_ctx->shutdown();
   }
   CHECK(mr->get_available_memory() == free_before);

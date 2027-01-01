@@ -80,6 +80,16 @@ class memory_reservation_manager;
 
 namespace cucascade::io {
 
+/// Dynamic pinned host staging telemetry for an @ref ioctx (zeros when the backend
+/// does not use dynamic host staging).
+struct host_staging_stats {
+  std::size_t held_bytes{0};
+  std::size_t peak_held_bytes{0};
+  std::uint64_t idle_reclaim_events{0};
+  std::uint64_t pressure_reclaim_events{0};
+  std::uint64_t reclaimed_bytes{0};
+};
+
 // ---------------------------------------------------------------------------
 // ioctx
 // ---------------------------------------------------------------------------
@@ -616,6 +626,18 @@ class ioctx : public std::enable_shared_from_this<ioctx> {
 
   /// Total pinned host staging bytes owned/borrowed by this context (0 if unreported).
   [[nodiscard]] virtual std::size_t host_staging_bytes() const noexcept { return 0; }
+
+  /// Cumulative dynamic host staging telemetry for this context (zeros if unsupported).
+  [[nodiscard]] virtual host_staging_stats staging_stats() const noexcept { return {}; }
+
+  /// Non-blocking hint asking a dynamically staged backend to return idle staging blocks
+  /// to its HOST pool immediately. Returns true if the backend supports dynamic idle
+  /// staging reclaim and accepted the request; false otherwise.
+  virtual bool reclaim_idle_staging() noexcept { return false; }
+
+  /// Set the HOST occupancy threshold for proactive staging reclaim. KvikIO ignores
+  /// values outside (0, 1) and clamps valid inputs to [0.05, 0.95]. No-op if unsupported.
+  virtual void set_staging_pressure_threshold(double /*fraction*/) noexcept {}
 
   // -- Object-store control plane ----------------------------------------------
   //

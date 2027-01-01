@@ -312,7 +312,30 @@ void ioctx::initialize_cache(
     rejected->shutdown();
     return;
   }
-  if (_cache) { _cache_weak = _cache; }
+  if (_cache) {
+    _cache_weak = _cache;
+    // The eviction budget is based on reservation limits rounded down to whole chunks.
+    // Express it in the same physical-capacity units as each staging allocator's probe.
+    auto const& pool = *_cache->_pool;
+    double capacity  = 0.0;
+    for (auto const* space :
+         reservation_manager.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST)) {
+      auto const* mr = space->get_memory_resource_of<cucascade::memory::Tier::HOST>();
+      // Each getter samples the same allocation counter independently. A concurrent
+      // allocation can skew one sum. Take the median per arena, only at cache creation.
+      auto const sample = [mr] {
+        return static_cast<double>(mr->get_total_allocated_bytes()) +
+               static_cast<double>(mr->get_available_memory());
+      };
+      auto const a = sample();
+      auto const b = sample();
+      capacity += a == b ? a : std::clamp(sample(), std::min(a, b), std::max(a, b));
+    }
+    if (capacity > 0.0) {
+      auto const budget = static_cast<double>(pool.max_allowed_budget_for_prefetching());
+      set_staging_pressure_threshold(std::clamp(0.95 * budget / capacity, 0.05, 0.95));
+    }
+  }
 }
 
 void ioctx::shutdown_cache() noexcept

@@ -67,6 +67,7 @@ struct kvikio_local_ioctx::impl {
   // close() only knows about submitted senders. Cover validation, inline
   // completions and the interval between successive sub-batch starts too.
   adapter::submission_tracker tracker;
+  std::shared_ptr<void> allocator_owner;
   std::shared_ptr<void> ctx_owner;
 
   [[nodiscard]] std::shared_ptr<kx::IoContext> ctx() const noexcept
@@ -277,8 +278,8 @@ std::shared_ptr<kvikio_local_ioctx> kvikio_local_ioctx::create(
     opts.reactor_groups.push_back(std::move(rg));
   }
 
-  opts.host_staging_allocator =
-    std::make_shared<adapter::dynamic_host_staging_allocator>(std::move(bindings));
+  auto allocator = std::make_shared<adapter::dynamic_host_staging_allocator>(std::move(bindings));
+  opts.host_staging_allocator = allocator;
 
   std::ignore = kx::IoContext::planned_host_staging_bytes(opts);
 
@@ -294,7 +295,8 @@ std::shared_ptr<kvikio_local_ioctx> kvikio_local_ioctx::create(
     }
   } const init_borrow{dom};
 
-  auto pimpl = std::make_unique<impl>();
+  auto pimpl             = std::make_unique<impl>();
+  pimpl->allocator_owner = std::move(allocator);
   try {
     pimpl->ctx_owner = std::make_shared<kx::IoContext>(std::move(opts));
   } catch (kx::CudaError const& e) {
@@ -385,6 +387,45 @@ std::size_t kvikio_local_ioctx::host_staging_bytes() const noexcept
   std::shared_lock<std::shared_mutex> lock(_lifecycle_mtx);
   return (_impl != nullptr && _impl->ctx_raw() != nullptr) ? _impl->ctx_raw()->host_staging_bytes()
                                                            : 0;
+}
+
+host_staging_stats kvikio_local_ioctx::staging_stats() const noexcept
+{
+  std::shared_ptr<void> alloc_owner;
+  {
+    std::shared_lock<std::shared_mutex> lock(_lifecycle_mtx);
+    if (_impl != nullptr) { alloc_owner = _impl->allocator_owner; }
+  }
+  auto const* alloc =
+    static_cast<adapter::dynamic_host_staging_allocator const*>(alloc_owner.get());
+  return alloc != nullptr ? adapter::to_cucascade_staging_stats(alloc->staging_stats())
+                          : host_staging_stats{};
+}
+
+bool kvikio_local_ioctx::reclaim_idle_staging() noexcept
+{
+  if (!_has_device_staging) { return false; }
+  std::shared_ptr<kx::IoContext> ctx;
+  {
+    std::shared_lock<std::shared_mutex> lock(_lifecycle_mtx);
+    if (_state == lifecycle_state::closed || _impl == nullptr) { return false; }
+    ctx = _impl->ctx();
+  }
+  if (ctx == nullptr) { return false; }
+  ctx->reclaim_idle_staging();
+  return true;
+}
+
+void kvikio_local_ioctx::set_staging_pressure_threshold(double fraction) noexcept
+{
+  std::shared_ptr<void> alloc_owner;
+  {
+    std::shared_lock<std::shared_mutex> lock(_lifecycle_mtx);
+    if (_impl != nullptr) { alloc_owner = _impl->allocator_owner; }
+  }
+  if (auto* alloc = static_cast<adapter::dynamic_host_staging_allocator*>(alloc_owner.get())) {
+    alloc->set_pressure_threshold_fraction(fraction);
+  }
 }
 
 std::vector<byte_range> kvikio_local_ioctx::align_and_coalesce(

@@ -63,6 +63,9 @@ namespace cucascade::io::rest {
  * staging; pure-device reads recycle per-reactor caches, borrow net deficits
  * across peers or from @p host_mr on demand, and return all idle blocks back to
  * @p host_mr after per-reactor idle timeout while retaining connections.
+ *
+ * The KvikIO backend applies kTLS receive placement to all phases and remembers a
+ * low-MTU fallback per origin for 60 s, clearing it on a successful jumbo probe.
  */
 class kvikio_rest_ioctx final : public ioctx {
   struct passkey {
@@ -173,6 +176,10 @@ class kvikio_rest_ioctx final : public ioctx {
   /// Total pinned host staging bytes currently held by this context (0 until @ref start).
   [[nodiscard]] std::size_t host_staging_bytes() const noexcept override;
 
+  [[nodiscard]] host_staging_stats staging_stats() const noexcept override;
+  bool reclaim_idle_staging() noexcept override;
+  void set_staging_pressure_threshold(double fraction) noexcept override;
+
   /// Cumulative transport counters aggregated across all KvikIO HTTP reactors.
   [[nodiscard]] transport_stats stats() const noexcept;
 
@@ -180,6 +187,8 @@ class kvikio_rest_ioctx final : public ioctx {
     std::span<byte_range const> ranges,
     std::optional<std::size_t> alignment = std::nullopt) const noexcept override;
 
+  /// Warm idle slots, refreshing aging connections at half the idle cutoff. The same
+  /// bucket is throttled for half the cutoff, or 60 s when aging is disabled.
   void warmup(std::string_view bucket_url) noexcept override;
 
   void list_objects_paged(std::string_view bucket,

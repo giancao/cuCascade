@@ -542,11 +542,15 @@ class fs_cache : public std::enable_shared_from_this<fs_cache> {
 
   /// Cumulative counts since the cache was created.
   struct counters_snapshot {
-    uint64_t n_reads{0};    ///< device read requests served by the cache
-    uint64_t hits{0};       ///< chunks served from the cache
-    uint64_t h2d{0};        ///< chunks (re)loaded via host-to-device IO
-    uint64_t misses{0};     ///< chunks read without the cache
-    uint64_t evictions{0};  ///< chunks evicted back to the pool
+    uint64_t n_reads{0};                 ///< device read requests served by the cache
+    uint64_t hits{0};                    ///< chunks served from the cache
+    uint64_t h2d{0};                     ///< chunks (re)loaded via host-to-device IO
+    uint64_t misses{0};                  ///< chunks read without the cache
+    uint64_t evictions{0};               ///< chunks evicted back to the pool
+    uint64_t staging_reclaim_nudges{0};  ///< pressure sweeps that nudged idle staging reclaim
+    uint64_t evictions_avoided_by_staging_reclaim{0};  ///< sweeps avoided after staging freed RAM
+    uint64_t evictions_with_staging_held{0};           ///< sweeps run while staging held > 0 B
+    uint64_t peak_staging_bytes_at_eviction{0};        ///< peak staging bytes seen during eviction
   };
 
   /// The cumulative counters that @ref summary reports, for a caller that wants numbers.
@@ -749,7 +753,7 @@ class fs_cache : public std::enable_shared_from_this<fs_cache> {
   /// in a transient stage with waiters asleep on it.
   static void drain_and_abandon(request_queue_type& queue) noexcept;
 
-  void evict_loop(const std::stop_token& st);
+  void evict_loop(const std::stop_token& st, std::weak_ptr<ioctx> const& staging_ctx);
 
   /// Teardown-only final sweep: hand every still-resident chunk buffer back to
   /// @c _pool before it is destroyed. @c evict_loop breaks out on the stop
@@ -802,6 +806,10 @@ class fs_cache : public std::enable_shared_from_this<fs_cache> {
     std::atomic<uint64_t> h2d{0};        // chunks (re)loaded via host->device IO (mark_loading)
     std::atomic<uint64_t> misses{0};     // chunks read fresh (missing / not yet usable)
     std::atomic<uint64_t> evictions{0};  // chunks evicted back to the pool
+    std::atomic<uint64_t> staging_reclaim_nudges{0};
+    std::atomic<uint64_t> evictions_avoided_by_staging_reclaim{0};
+    std::atomic<uint64_t> evictions_with_staging_held{0};
+    std::atomic<uint64_t> peak_staging_bytes_at_eviction{0};
   };
   [[nodiscard]] counters_snapshot sample_counters() const noexcept;
   [[nodiscard]] static std::string format_summary(counters_snapshot const& sample,

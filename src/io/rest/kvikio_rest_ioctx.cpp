@@ -743,6 +743,45 @@ std::size_t kvikio_rest_ioctx::host_staging_bytes() const noexcept
   return alloc ? alloc->held_bytes() : 0;
 }
 
+host_staging_stats kvikio_rest_ioctx::staging_stats() const noexcept
+{
+  std::shared_ptr<void> alloc_owner;
+  {
+    std::shared_lock<std::shared_mutex> lock(_lifecycle_mtx);
+    if (_impl != nullptr) { alloc_owner = _impl->allocator_owner; }
+  }
+  auto const* alloc =
+    static_cast<adapter::dynamic_host_staging_allocator const*>(alloc_owner.get());
+  return alloc != nullptr ? adapter::to_cucascade_staging_stats(alloc->staging_stats())
+                          : host_staging_stats{};
+}
+
+bool kvikio_rest_ioctx::reclaim_idle_staging() noexcept
+{
+  if (_host_mr == nullptr) { return false; }
+  std::shared_ptr<kx::IoContext> ctx;
+  {
+    std::shared_lock<std::shared_mutex> lock(_lifecycle_mtx);
+    if (_state != lifecycle_state::running || _impl == nullptr) { return false; }
+    ctx = _impl->ctx();
+  }
+  if (ctx == nullptr) { return false; }
+  ctx->reclaim_idle_staging();
+  return true;
+}
+
+void kvikio_rest_ioctx::set_staging_pressure_threshold(double fraction) noexcept
+{
+  std::shared_ptr<void> alloc_owner;
+  {
+    std::shared_lock<std::shared_mutex> lock(_lifecycle_mtx);
+    if (_impl != nullptr) { alloc_owner = _impl->allocator_owner; }
+  }
+  if (auto* alloc = static_cast<adapter::dynamic_host_staging_allocator*>(alloc_owner.get())) {
+    alloc->set_pressure_threshold_fraction(fraction);
+  }
+}
+
 transport_stats kvikio_rest_ioctx::stats() const noexcept
 {
   std::shared_ptr<kx::IoContext> ctx;
