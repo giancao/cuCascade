@@ -2022,7 +2022,8 @@ class fs_cache::cache_device_read_source final : public io::detail::async_source
         auto const first = (request_rng.offset / cache_ptr->_chunk_size) * cache_ptr->_chunk_size;
         auto const last =
           ((request_rng.end() - 1) / cache_ptr->_chunk_size) * cache_ptr->_chunk_size;
-        auto const positions = ((last - first) / cache_ptr->_chunk_size) + 1;
+        auto const positions     = ((last - first) / cache_ptr->_chunk_size) + 1;
+        auto const request_first = prepared.size();
         reserve_additional(pinned, chunks.size());
         reserve_additional(claimed, chunks.size());
 
@@ -2053,7 +2054,7 @@ class fs_cache::cache_device_read_source final : public io::detail::async_source
             claimed.push_back(chunk);
             ++loads;
             if (merge_fill(prepared,
-                           0,
+                           request_first,
                            needed,
                            chunk,
                            device_dst,
@@ -2070,7 +2071,7 @@ class fs_cache::cache_device_read_source final : public io::detail::async_source
           }
 
           device_buffer const miss_dst{device_dst, _stream, device_id.value()};
-          if (!merge_device_miss(prepared, 0, needed, miss_dst)) {
+          if (!merge_device_miss(prepared, request_first, needed, miss_dst)) {
             prepared.emplace_back(needed, miss_dst);
           }
           ++misses;

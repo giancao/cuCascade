@@ -1103,6 +1103,52 @@ TEST_CASE("a device read of several cold chunks fills them with one backend slic
   CHECK(holds_pattern(host, span_offset));
 }
 
+TEST_CASE("a multi-range device read does not merge fills across its ranges",
+          "[cache][read-arbitration][fill-merge][gpu_execution]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+  arbitration_fixture fixture;
+  advise_range(*fixture.datasource, 0, 2 * controlled_chunk_bytes);
+  REQUIRE(fixture.datasource->prepare_prefetch(false) == prepare_result::prepared);
+  rmm::cuda_stream stream;
+  rmm::device_buffer destination(2 * controlled_chunk_bytes, stream);
+  stream_cleanup drain{stream};
+  auto* const base = static_cast<std::uint8_t*>(destination.data());
+  std::array<cucascade::io::slice, 2> const ranges{
+    cucascade::io::slice{0, controlled_chunk_bytes, base},
+    cucascade::io::slice{
+      controlled_chunk_bytes, controlled_chunk_bytes, base + controlled_chunk_bytes}};
+  held_request first;
+  held_request second;
+  read_cleanup cleanup{*fixture.context, {&first, &second}};
+  auto read = launched(
+    fixture.datasource->device_read_ranges_async(ranges, ::cuda::stream_ref{stream.value()}));
+  first.request = fixture.context->backend().wait_take(2s);
+  REQUIRE(first.request != nullptr);
+  second.request = fixture.context->backend().wait_take(100ms);
+  auto const slices =
+    first.request->remaining_slices() + (second.request ? second.request->remaining_slices() : 0);
+  REQUIRE(slices == 2);
+  CHECK(first.request->slices[0].offset() == 0);
+  CHECK(first.request->slices[0].size() == controlled_chunk_bytes);
+  CHECK(first.request->slices[0].d_buffer.data == base);
+  auto const& second_slice =
+    first.request->slices.size() > 1 ? first.request->slices[1] : second.request->slices[0];
+  CHECK(second_slice.offset() == controlled_chunk_bytes);
+  CHECK(second_slice.size() == controlled_chunk_bytes);
+  CHECK(second_slice.d_buffer.data == base + controlled_chunk_bytes);
+  complete_with_pattern(first);
+  if (second.request) { complete_with_pattern(second); }
+  REQUIRE(read.wait_for(2s) == std::future_status::ready);
+  CHECK(read.get() == destination.size());
+  std::vector<std::uint8_t> host(destination.size());
+  REQUIRE(cudaMemcpyAsync(
+            host.data(), destination.data(), host.size(), cudaMemcpyDeviceToHost, stream.value()) ==
+          cudaSuccess);
+  stream.synchronize();
+  CHECK(holds_pattern(host, 0));
+}
+
 TEST_CASE("a prefetch of several chunks fills them with one backend slice",
           "[cache][read-arbitration][fill-merge]")
 {
@@ -1196,6 +1242,70 @@ TEST_CASE("a device read of several uncached chunks it does not fill is one back
           cudaSuccess);
   stream.synchronize();
   CHECK(holds_pattern(host, span_offset));
+}
+
+TEST_CASE("a multi-range device read does not merge misses across its ranges",
+          "[cache][read-arbitration][fill-merge][gpu_execution]")
+{
+  if (run_in_child("CUCASCADE_CACHE_ARBITRATION_CHILD", 30s)) { return; }
+  arbitration_fixture fixture;
+  constexpr std::size_t first_size  = read_size;
+  constexpr std::size_t second_size = 2 * read_size;
+  constexpr std::size_t total_size  = first_size + second_size;
+  rmm::cuda_stream stream;
+  rmm::device_buffer destination(total_size, stream);
+  stream_cleanup drain{stream};
+  auto* const base = static_cast<std::uint8_t*>(destination.data());
+  std::array<cucascade::io::slice, 2> const ranges{
+    cucascade::io::slice{0, first_size, base},
+    cucascade::io::slice{first_size, second_size, base + first_size}};
+  held_request first;
+  held_request second;
+  read_cleanup cleanup{*fixture.context, {&first, &second}};
+  auto read = launched(
+    fixture.datasource->device_read_ranges_async(ranges, ::cuda::stream_ref{stream.value()}));
+  first.request = fixture.context->backend().wait_take(2s);
+  REQUIRE(first.request != nullptr);
+  second.request = fixture.context->backend().wait_take(100ms);
+  auto const slices =
+    first.request->remaining_slices() + (second.request ? second.request->remaining_slices() : 0);
+  REQUIRE(slices == 2);
+  CHECK(first.request->slices[0].offset() == 0);
+  CHECK(first.request->slices[0].size() == first_size);
+  CHECK(first.request->slices[0].d_buffer.data == base);
+  auto const& second_slice =
+    first.request->slices.size() > 1 ? first.request->slices[1] : second.request->slices[0];
+  CHECK(second_slice.offset() == first_size);
+  CHECK(second_slice.size() == second_size);
+  CHECK(second_slice.d_buffer.data == base + first_size);
+  auto const complete_device_misses = [](held_request& held) {
+    while (!held.request->empty()) {
+      auto slice = held.request->take_front();
+      CHECK(slice.needs_staging());
+      std::vector<std::uint8_t> bytes(slice.size());
+      for (std::size_t i = 0; i < bytes.size(); ++i) {
+        bytes[i] = pattern(slice.offset() + i);
+      }
+      REQUIRE(cudaMemcpyAsync(slice.d_buffer.data,
+                              bytes.data(),
+                              bytes.size(),
+                              cudaMemcpyHostToDevice,
+                              slice.d_buffer.stream.get()) == cudaSuccess);
+      REQUIRE(cudaStreamSynchronize(slice.d_buffer.stream.get()) == cudaSuccess);
+      held.request->coordinator->on_complete();
+    }
+    held.request.reset();
+  };
+  complete_device_misses(first);
+  if (second.request) { complete_device_misses(second); }
+  REQUIRE(read.wait_for(2s) == std::future_status::ready);
+  CHECK(read.get() == total_size);
+  std::vector<std::uint8_t> host(total_size);
+  REQUIRE(cudaMemcpyAsync(
+            host.data(), destination.data(), host.size(), cudaMemcpyDeviceToHost, stream.value()) ==
+          cudaSuccess);
+  stream.synchronize();
+  CHECK(holds_pattern(host, 0));
 }
 
 TEST_CASE("the fill slices of one read share one completion",
