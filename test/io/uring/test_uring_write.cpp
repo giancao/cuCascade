@@ -15,10 +15,15 @@
  * limitations under the License.
  */
 
+#include "io/detail/io_event.hpp"
 #include "io/detail/local_descriptor.hpp"
+#include "utils/allocation_counter.hpp"
 #include "utils/child_test_runner.hpp"
+#include "utils/cuda_test_utils.hpp"
 #include "utils/hardware_requirements.hpp"
+#include "utils/sender_test_helpers.hpp"
 
+#include <cucascade/error.hpp>
 #include <cucascade/exec/thread_util.hpp>
 #include <cucascade/io/config.hpp>
 #include <cucascade/io/datasource_factory.hpp>
@@ -66,6 +71,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -273,7 +279,8 @@ class write_context {
   auto object = ctx.open_io_object(path);
   std::vector<std::uint8_t> out(object->size());
   if (!out.empty()) {
-    REQUIRE(ctx.host_read_async_io(*object, 0, out.size(), out.data()).get() == out.size());
+    REQUIRE(cucascade::io::sync_wait(ctx.host_read_async_io(*object, 0, out.size(), out.data())) ==
+            out.size());
   }
   return out;
 }
@@ -289,21 +296,32 @@ class write_context {
   return std::errc{};
 }
 
-template <class Future>
-[[nodiscard]] std::exception_ptr failure_of(Future&& future)
+template <class Sender>
+[[nodiscard]] std::exception_ptr failure_of(Sender&& sender)
 {
   try {
-    std::ignore = std::forward<Future>(future).get();
+    std::ignore = cucascade::io::sync_wait(std::forward<Sender>(sender));
   } catch (...) {
     return std::current_exception();
   }
   return nullptr;
 }
 
-[[nodiscard]] std::exception_ptr flush_failure_of(cucascade::exec::semi_future<void>&& future)
+[[nodiscard]] std::exception_ptr started_failure_of(
+  cucascade::test::started_sender<std::size_t>& op)
 {
   try {
-    std::move(future).get();
+    std::ignore = op.wait_get(std::chrono::seconds(30));
+  } catch (...) {
+    return std::current_exception();
+  }
+  return nullptr;
+}
+
+[[nodiscard]] std::exception_ptr flush_failure_of(cucascade::io::done_sender&& sender)
+{
+  try {
+    cucascade::io::sync_wait(std::move(sender));
   } catch (...) {
     return std::current_exception();
   }
@@ -658,11 +676,12 @@ TEST_CASE("uring asynchronous host and device writes round-trip", "[io][uring][w
       auto const host_at   = offset + (seed % 3) * 64 * MiB;
       auto const device_at = host_at + size + 8191;
 
-      auto host_future = ctx->host_write_async(*object, host_at, size, host.get());
-      auto device_future =
-        ctx->device_write_async(*object, device_at, size, device.get(), stream.ref());
-      CHECK(std::move(host_future).get() == size);
-      CHECK(std::move(device_future).get() == size);
+      auto host_op =
+        cucascade::test::start_sender(ctx->host_write_async(*object, host_at, size, host.get()));
+      auto device_op = cucascade::test::start_sender(
+        ctx->device_write_async(*object, device_at, size, device.get(), stream.ref()));
+      CHECK(host_op.wait_get(std::chrono::seconds(30)) == size);
+      CHECK(device_op.wait_get(std::chrono::seconds(30)) == size);
       shadow.write(host_at, host_data);
       shadow.write(device_at, device_data);
       CHECK(object->size() == shadow.bytes().size());
@@ -684,7 +703,8 @@ TEST_CASE("uring device write observes the work queued on its stream", "[io][uri
   // Queue the producer, then the write, without synchronizing in between.
   REQUIRE(cudaMemsetAsync(device.get(), 0x11, bytes, stream.get()) == cudaSuccess);
   REQUIRE(cudaMemsetAsync(device.get(), 0xAB, bytes, stream.get()) == cudaSuccess);
-  CHECK(ctx->device_write_async(*object, 0, bytes, device.get(), stream.ref()).get() == bytes);
+  CHECK(cucascade::io::sync_wait(
+          ctx->device_write_async(*object, 0, bytes, device.get(), stream.ref())) == bytes);
 
   auto const contents = path.contents();
   REQUIRE(contents.size() == bytes);
@@ -714,8 +734,8 @@ TEST_CASE("uring device writes order after the caller's default streams", "[io][
             [](void*) { std::this_thread::sleep_for(std::chrono::milliseconds{300}); },
             nullptr) == cudaSuccess);
   REQUIRE(cudaMemsetAsync(device.get(), 0xAB, bytes, caller_stream) == cudaSuccess);
-  CHECK(ctx->device_write_async(*object, 0, bytes, device.get(), ::cuda::stream_ref{caller_stream})
-          .get() == bytes);
+  CHECK(cucascade::io::sync_wait(ctx->device_write_async(
+          *object, 0, bytes, device.get(), ::cuda::stream_ref{caller_stream})) == bytes);
 
   auto const contents = path.contents();
   REQUIRE(contents.size() == bytes);
@@ -742,40 +762,106 @@ TEST_CASE("uring device writes whose staging copy event reports an error wait fo
     struct restore {
       ~restore() { cucascade::io::uring::detail::fail_copy_queries_for_testing(0); }
     } const restored;
-    CHECK(ctx->device_write_async(*object, 0, bytes, device.get(), stream.ref()).get() == bytes);
+    CHECK(cucascade::io::sync_wait(
+            ctx->device_write_async(*object, 0, bytes, device.get(), stream.ref())) == bytes);
   }
   auto const contents = path.contents();
   REQUIRE(contents.size() == bytes);
   CHECK(std::all_of(contents.begin(), contents.end(), [](std::uint8_t b) { return b == 0xAB; }));
 }
 
-TEST_CASE("uring device writes whose staging copy fails to start wait out a non-fatal stream error",
+TEST_CASE("uring device writes whose staging copy fails to start wait out a stream error",
           "[io][uring][write]")
 {
-  // The event record fails after the D2H copy was queued.  cudaStreamSynchronize also returns
-  // errors of earlier asynchronous work, so one that does not put the context out of service
-  // does not show the queued copy done: the write settles (and its staging block goes back)
-  // only once the stream does.
-  write_context ctx;
+  using namespace std::chrono_literals;
+  if (cucascade::test::run_in_child("CUCASCADE_WRITE_RECORD_CHILD", 45s)) { return; }
+  // A failed event record after D2H falls back to stream synchronization. An
+  // ordinary stream error leaves the original record error intact. ECC must win.
+  auto const stream_error = GENERATE(cudaErrorInvalidValue, cudaErrorECCUncorrectable);
+  CAPTURE(stream_error);
+  write_context ctx{1};
   scratch_path path;
-  auto object                 = ctx->open_io_object_for_write(path.str());
-  constexpr std::size_t bytes = MiB;
-  device_bytes device{std::vector<std::uint8_t>(bytes, 0x11)};
+  auto object = ctx->open_io_object_for_write(path.str());
+  device_bytes device{std::vector<std::uint8_t>(MiB, 0x11)};
   cuda_stream stream;
-  cucascade::io::uring::detail::set_copy_event_record_failure_for_testing(true);
+  cucascade::test::started_op<std::size_t> pending;
   struct restore {
     ~restore()
     {
       cucascade::io::uring::detail::set_copy_event_record_failure_for_testing(false);
       cucascade::io::uring::detail::fail_copy_queries_for_testing(0);
     }
-  } const restored;
-  cucascade::io::uring::detail::fail_copy_queries_for_testing(cudaSuccess, cudaErrorInvalidValue);
-  auto pending = ctx->device_write_async(*object, 0, bytes, device.get(), stream.ref());
-  std::this_thread::sleep_for(std::chrono::milliseconds{300});
-  CHECK_FALSE(pending.is_ready());
+  } const reset;
+  cucascade::io::uring::detail::set_copy_event_record_failure_for_testing(true);
+  cucascade::io::uring::detail::fail_copy_queries_for_testing(cudaSuccess, stream_error);
+  pending = cucascade::test::start_sender(
+    ctx->device_write_async(*object, 0, MiB, device.get(), stream.ref()));
+  auto const deadline = std::chrono::steady_clock::now() + 5s;
+  while (!cucascade::io::uring::detail::stream_fault_observed_for_testing()) {
+    REQUIRE(std::chrono::steady_clock::now() < deadline);
+    std::this_thread::sleep_for(1ms);
+  }
+  CHECK_FALSE(pending.is_done());
+  pending.request_stop();
+  CHECK_FALSE(pending.wait_for(20ms));
   cucascade::io::uring::detail::fail_copy_queries_for_testing(0);
-  CHECK_THROWS(std::move(pending).get());
+  try {
+    std::ignore = pending.wait_get(5s);
+    FAIL("expected a post-submit event recording error or higher priority stream failure");
+  } catch (cucascade::cuda_status_error const& err) {
+    CHECK(err.error_code() ==
+          (stream_error == cudaErrorECCUncorrectable ? stream_error : cudaErrorNotPermitted));
+  }
+  CHECK(path.contents().empty());
+}
+
+TEST_CASE("uring staged writes preserve fatal copy errors across stop and shutdown",
+          "[io][uring][write][stop]")
+{
+  using namespace std::chrono_literals;
+  if (cucascade::test::run_in_child("CUCASCADE_WRITE_DRAIN_CHILD", 45s)) { return; }
+  bool const shutdown = GENERATE(false, true);
+  CAPTURE(shutdown);
+  write_context ctx{1};
+  scratch_path target;
+  auto writer = ctx->open_io_object_for_write(target.str());
+  scratch_path probe;
+  probe.fill(pattern(IO_BLOCK_SIZE, 1));
+  auto reader = ctx->open_io_object(probe.str());
+  device_bytes source{pattern(MiB, 2)};
+  cuda_stream stream;
+
+  cucascade::test::started_op<std::size_t> pending;
+  std::jthread stopper;
+  struct restore {
+    ~restore() { cucascade::io::uring::detail::fail_copy_queries_for_testing(0); }
+  } const reset;
+  cucascade::io::uring::detail::fail_copy_queries_for_testing(cudaErrorInvalidValue,
+                                                              cudaErrorECCUncorrectable);
+  pending = cucascade::test::start_sender(
+    ctx->device_write_async(*writer, 0, MiB, source.get(), stream.ref()));
+
+  // A later request on the only worker cannot finish until the worker has polled
+  // the D2H. No other device work is queued on the caller's stream.
+  std::uint8_t byte = 0;
+  REQUIRE(cucascade::test::sync_wait_for(ctx->host_read_async_io(*reader, 0, 1, &byte), 5s) == 1);
+  REQUIRE(ctx->reactor_gauges().front().queued_bytes == MiB);
+  pending.request_stop();
+  if (shutdown) {
+    stopper = std::jthread([&] { ctx->shutdown(); });
+  }
+  CHECK_FALSE(pending.wait_for(50ms));
+  CHECK(target.contents().empty());
+  cucascade::io::uring::detail::fail_copy_queries_for_testing(0);
+  if (stopper.joinable()) { stopper.join(); }
+  try {
+    std::ignore = pending.wait_get(5s);
+    FAIL("expected the staged copy failure");
+  } catch (cucascade::cuda_status_error const& error) {
+    CHECK(error.error_code() == cudaErrorECCUncorrectable);
+  }
+  CHECK(target.contents().empty());
+  CHECK(ctx->reactor_gauges().front().queued_bytes == 0);
 }
 
 TEST_CASE("uring vectored writes place every segment", "[io][uring][write]")
@@ -799,7 +885,7 @@ TEST_CASE("uring vectored writes place every segment", "[io][uring][write]")
                                     {10, 4086, source.get() + 10},
                                     {4096, 2 * MiB + 100 - 4096, source.get() + 4096},
                                     {5 * MiB, 0, nullptr}};
-    CHECK(ctx->host_writev_async(*object, slices).get() == 3 * MiB);
+    CHECK(cucascade::io::sync_wait(ctx->host_writev_async(*object, slices)) == 3 * MiB);
     shadow.write(0, bytes);
   }
 
@@ -832,8 +918,8 @@ TEST_CASE("uring vectored writes place every segment", "[io][uring][write]")
     for (auto const size : sizes) {
       total += size;
     }
-    CHECK(ctx->mixed_writev_async(*object, host_slices, device_slices, stream.ref()).get() ==
-          total);
+    CHECK(cucascade::io::sync_wait(
+            ctx->mixed_writev_async(*object, host_slices, device_slices, stream.ref())) == total);
   }
 
   SECTION("device segments only")
@@ -842,15 +928,16 @@ TEST_CASE("uring vectored writes place every segment", "[io][uring][write]")
     device_bytes source{bytes};
     std::vector<write_slice> slices{{6 * MiB, 3 * MiB + 11, source.get() + 6 * MiB},
                                     {0, 6 * MiB, source.get()}};
-    CHECK(ctx->device_writev_async(*object, slices, stream.ref()).get() == bytes.size());
+    CHECK(cucascade::io::sync_wait(ctx->device_writev_async(*object, slices, stream.ref())) ==
+          bytes.size());
     shadow.write(0, bytes);
   }
 
   SECTION("only empty segments write nothing")
   {
     std::vector<write_slice> slices{{0, 0, nullptr}, {4096, 0, nullptr}};
-    CHECK(ctx->host_writev_async(*object, slices).get() == 0);
-    CHECK(ctx->device_writev_async(*object, slices, stream.ref()).get() == 0);
+    CHECK(cucascade::io::sync_wait(ctx->host_writev_async(*object, slices)) == 0);
+    CHECK(cucascade::io::sync_wait(ctx->device_writev_async(*object, slices, stream.ref())) == 0);
   }
 
   CHECK(object->size() == shadow.bytes().size());
@@ -866,12 +953,14 @@ TEST_CASE("uring writes past EOF extend the file and leave holes", "[io][uring][
   REQUIRE(object->size() == 1000);
 
   auto const tail = pattern(10, 4);
-  CHECK(ctx->host_write_async(*object, MiB + 3, tail.size(), tail.data()).get() == tail.size());
+  CHECK(cucascade::io::sync_wait(
+          ctx->host_write_async(*object, MiB + 3, tail.size(), tail.data())) == tail.size());
   CHECK(object->size() == MiB + 13);
 
   // Reads through the writable object clamp to the grown size.
   std::vector<std::uint8_t> through(MiB + 100, 0xFF);
-  CHECK(ctx->host_read_async_io(*object, 0, through.size(), through.data()).get() == MiB + 13);
+  CHECK(cucascade::io::sync_wait(
+          ctx->host_read_async_io(*object, 0, through.size(), through.data())) == MiB + 13);
   CHECK(std::equal(tail.begin(), tail.end(), through.begin() + MiB + 3));
   CHECK(std::all_of(
     through.begin() + 1000, through.begin() + MiB + 3, [](std::uint8_t b) { return b == 0; }));
@@ -891,8 +980,9 @@ TEST_CASE("uring zero-length writes do nothing", "[io][uring][write]")
   auto object = ctx->open_io_object_for_write(path.str(), {.mode = write_mode::open_existing});
 
   CHECK(ctx->host_write(*object, 5, 0, nullptr) == 0);
-  CHECK(ctx->host_write_async(*object, 5000, 0, nullptr).get() == 0);
-  CHECK(ctx->device_write_async(*object, 5000, 0, nullptr, stream.ref()).get() == 0);
+  CHECK(cucascade::io::sync_wait(ctx->host_write_async(*object, 5000, 0, nullptr)) == 0);
+  CHECK(cucascade::io::sync_wait(
+          ctx->device_write_async(*object, 5000, 0, nullptr, stream.ref())) == 0);
   CHECK(object->size() == 100);
   CHECK(path.contents() == pattern(100, 5));
 
@@ -988,10 +1078,11 @@ TEST_CASE("uring flush makes completed writes durable", "[io][uring][write]")
   scratch_path path;
   auto object      = ctx->open_io_object_for_write(path.str());
   auto const bytes = pattern(MiB + 3, 9);
-  CHECK(ctx->host_write_async(*object, 0, bytes.size(), bytes.data()).get() == bytes.size());
+  CHECK(cucascade::io::sync_wait(ctx->host_write_async(*object, 0, bytes.size(), bytes.data())) ==
+        bytes.size());
   CHECK_NOTHROW(ctx->flush(*object));
-  CHECK_NOTHROW(ctx->flush_async(*object).get());
-  CHECK_NOTHROW(ctx->flush_async(*object, io_priority::low).get());
+  CHECK_NOTHROW(cucascade::io::sync_wait(ctx->flush_async(*object)));
+  CHECK_NOTHROW(cucascade::io::sync_wait(ctx->flush_async(*object, io_priority::low)));
   CHECK(path.contents() == bytes);
 }
 
@@ -1004,11 +1095,12 @@ TEST_CASE("uring low-priority writes complete", "[io][uring][write]")
   auto const first  = pattern(5 * MiB, 10);
   auto const second = pattern(5 * MiB, 11);
   device_bytes device{second};
-  auto low  = ctx->host_write_async(*object, 0, first.size(), first.data(), io_priority::low);
-  auto high = ctx->device_write_async(
-    *object, first.size(), second.size(), device.get(), stream.ref(), io_priority::high);
-  CHECK(std::move(low).get() == first.size());
-  CHECK(std::move(high).get() == second.size());
+  auto low = cucascade::test::start_sender(
+    ctx->host_write_async(*object, 0, first.size(), first.data(), io_priority::low));
+  auto high = cucascade::test::start_sender(ctx->device_write_async(
+    *object, first.size(), second.size(), device.get(), stream.ref(), io_priority::high));
+  CHECK(low.wait_get(std::chrono::seconds(30)) == first.size());
+  CHECK(high.wait_get(std::chrono::seconds(30)) == second.size());
   auto contents = path.contents();
   REQUIRE(contents.size() == first.size() + second.size());
   CHECK(std::equal(first.begin(), first.end(), contents.begin()));
@@ -1054,15 +1146,16 @@ TEST_CASE("uring concurrent writers of disjoint ranges sharing blocks", "[io][ur
           std::size_t written = 0;
           switch (i % 4) {
             case 0: written = ctx->host_write(*object, offset, size, src); break;
-            case 1: written = ctx->host_write_async(*object, offset, size, src).get(); break;
+            case 1:
+              written = cucascade::io::sync_wait(ctx->host_write_async(*object, offset, size, src));
+              break;
             default:
-              written = ctx
-                          ->device_write_async(*object,
-                                               offset,
-                                               size,
-                                               static_cast<std::uint8_t*>(device) + offset,
-                                               ::cuda::stream_ref{stream})
-                          .get();
+              written = cucascade::io::sync_wait(
+                ctx->device_write_async(*object,
+                                        offset,
+                                        size,
+                                        static_cast<std::uint8_t*>(device) + offset,
+                                        ::cuda::stream_ref{stream}));
           }
           if (written != size) throw std::runtime_error("short write");
         }
@@ -1092,17 +1185,17 @@ TEST_CASE("uring shutdown settles every in-flight write", "[io][uring][write]")
   device_bytes device{data};
   cuda_stream stream;
 
-  std::vector<cucascade::exec::semi_future<std::size_t>> futures;
+  std::vector<cucascade::test::started_sender<std::size_t>> ops;
   std::shared_ptr<io_object> object;
   {
     write_context ctx;
     object = ctx->open_io_object_for_write(path.str());
     for (std::size_t i = 0; i < count; ++i) {
       auto const offset = i * bytes;
-      futures.push_back(
+      ops.push_back(cucascade::test::start_sender(
         i % 2 == 0
           ? ctx->host_write_async(*object, offset, bytes, data.data() + offset)
-          : ctx->device_write_async(*object, offset, bytes, device.get() + offset, stream.ref()));
+          : ctx->device_write_async(*object, offset, bytes, device.get() + offset, stream.ref())));
     }
     ctx->shutdown();
   }
@@ -1110,7 +1203,7 @@ TEST_CASE("uring shutdown settles every in-flight write", "[io][uring][write]")
   auto const contents   = path.contents();
   std::size_t succeeded = 0;
   for (std::size_t i = 0; i < count; ++i) {
-    auto const error = failure_of(std::move(futures[i]));
+    auto const error = started_failure_of(ops[i]);
     if (error == nullptr) {
       ++succeeded;
       auto const offset = i * bytes;
@@ -1160,9 +1253,9 @@ TEST_CASE("uring aligned writes bypass the page cache", "[io][uring][write]")
   device_bytes device{device_data};
   // Host body straight from an aligned buffer, device body staged; the device
   // write ends 100 bytes into a page, which alone goes through the page cache.
-  CHECK(ctx->host_write_async(*object, 0, body, host.get()).get() == body);
-  CHECK(ctx->device_write_async(*object, body, body + 100, device.get(), stream.ref()).get() ==
-        body + 100);
+  CHECK(cucascade::io::sync_wait(ctx->host_write_async(*object, 0, body, host.get())) == body);
+  CHECK(cucascade::io::sync_wait(ctx->device_write_async(
+          *object, body, body + 100, device.get(), stream.ref())) == body + 100);
 
   auto const file_bytes = object->size();
   REQUIRE(file_bytes == 2 * body + 100);
@@ -1216,9 +1309,10 @@ TEST_CASE("uring write throughput probe", "[.][io][uring][write_bench]")
                                   : static_cast<std::uint8_t const*>(pinned) + misalignment;
       slices.emplace_back(offset, seg, src);
     }
-    auto const start   = std::chrono::steady_clock::now();
-    auto const written = on_device ? ctx->device_writev_async(*object, slices, stream.ref()).get()
-                                   : ctx->host_writev_async(*object, slices).get();
+    auto const start = std::chrono::steady_clock::now();
+    auto const written =
+      on_device ? cucascade::io::sync_wait(ctx->device_writev_async(*object, slices, stream.ref()))
+                : cucascade::io::sync_wait(ctx->host_writev_async(*object, slices));
     auto const seconds =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     ctx->flush(*object);
@@ -1259,41 +1353,45 @@ TEST_CASE("uring a request stalled on its caller's stream does not hold up other
   stream_gate gate;
   gate.block(stream.get());
 
-  cucascade::exec::semi_future<std::size_t> stalled;
+  std::optional<cucascade::test::started_sender<std::size_t>> stalled;
   std::size_t stalled_bytes = 0;
   SECTION("a staged device write")
   {
     stalled_bytes = 4 * MiB;
-    stalled       = ctx->device_write_async(*writer, 0, stalled_bytes, device.get(), stream.ref());
+    stalled.emplace(cucascade::test::start_sender(
+      ctx->device_write_async(*writer, 0, stalled_bytes, device.get(), stream.ref())));
   }
   SECTION("a staged device write larger than the reactor's staging")
   {
     // Planned before its stream is ready, its D2H copies would hold every
     // staging slot, and the probes below could not get one.
     stalled_bytes = 64 * MiB;
-    stalled = ctx->device_write_async(*writer, 16 * MiB, stalled_bytes, large.get(), stream.ref());
+    stalled.emplace(cucascade::test::start_sender(
+      ctx->device_write_async(*writer, 16 * MiB, stalled_bytes, large.get(), stream.ref())));
   }
   SECTION("a device read's host-to-device copy")
   {
     stalled_bytes = MiB;
-    stalled = ctx->device_read_async_io(*reader, 0, stalled_bytes, device.get(), stream.ref());
+    stalled.emplace(cucascade::test::start_sender(
+      ctx->device_read_async_io(*reader, 0, stalled_bytes, device.get(), stream.ref())));
   }
   // Let the reactor reach the stalled request's copy.
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
   auto const start = std::chrono::steady_clock::now();
   std::vector<std::uint8_t> read_back_bytes(4096);
-  CHECK(
-    ctx->host_read_async_io(*reader, 4096, read_back_bytes.size(), read_back_bytes.data()).get() ==
-    read_back_bytes.size());
+  CHECK(cucascade::io::sync_wait(
+          ctx->host_read_async_io(*reader, 4096, read_back_bytes.size(), read_back_bytes.data())) ==
+        read_back_bytes.size());
   auto const other = pattern(8192, 32);
-  CHECK(ctx->host_write_async(*writer, 8 * MiB, other.size(), other.data()).get() == other.size());
+  CHECK(cucascade::io::sync_wait(
+          ctx->host_write_async(*writer, 8 * MiB, other.size(), other.data())) == other.size());
   auto const elapsed = std::chrono::steady_clock::now() - start;
   CHECK(elapsed < std::chrono::seconds(1));
-  CHECK_FALSE(stalled.is_ready());
+  CHECK_FALSE(stalled->is_done());
 
   gate.release();
-  CHECK(std::move(stalled).get() == stalled_bytes);
+  CHECK(stalled->wait_get(std::chrono::seconds(30)) == stalled_bytes);
   CHECK(
     std::equal(read_back_bytes.begin(), read_back_bytes.end(), pattern(MiB, 30).begin() + 4096));
 }
@@ -1355,7 +1453,7 @@ TEST_CASE("uring short writes are resubmitted and a file size limit fails cleanl
     CHECK(std::filesystem::file_size(path.str()) <= limit);
 
     // The reactor is still usable, and a write below the limit succeeds.
-    CHECK(ctx->host_write_async(*object, 0, 1000, host.get()).get() == 1000);
+    CHECK(cucascade::io::sync_wait(ctx->host_write_async(*object, 0, 1000, host.get())) == 1000);
     CHECK(object->size() >= 1000);
   }
 }
@@ -1396,7 +1494,8 @@ TEST_CASE("uring writes and truncating opens invalidate the path's metadata", "[
     auto writer = ctx->open_io_object_for_write(path.str(), {.mode = write_mode::open_existing});
     CHECK(store.has_path(path.str()));
     auto const bytes = pattern(100, 41);
-    CHECK(ctx->host_write_async(*writer, 0, bytes.size(), bytes.data()).get() == bytes.size());
+    CHECK(cucascade::io::sync_wait(ctx->host_write_async(*writer, 0, bytes.size(), bytes.data())) ==
+          bytes.size());
     CHECK_FALSE(store.has_path(path.str()));
   }
   SECTION("a truncating open")
@@ -1543,12 +1642,13 @@ TEST_CASE("uring host-only reactors serve host I/O without staging", "[io][uring
         auto const bytes = pattern(size, ++seed);
         host_bytes source{bytes, misalignment};
         auto const at = offset + (seed % 4) * 8 * MiB;
-        CHECK(ctx.host_write_async(*object, at, size, source.get()).get() == size);
+        CHECK(cucascade::io::sync_wait(ctx.host_write_async(*object, at, size, source.get())) ==
+              size);
         shadow.write(at, bytes);
       }
     }
   }
-  ctx.flush_async(*object).get();
+  cucascade::io::sync_wait(ctx.flush_async(*object));
   CHECK(path.contents() == shadow.bytes());
   CHECK(read_back(ctx, path.str()) == shadow.bytes());
 
@@ -1590,24 +1690,25 @@ TEST_CASE("uring per-GPU pool separates the reads and the writes of a GPU", "[io
   device_bytes device_source{device_data};
 
   // Reactor 1 writes ...
-  CHECK(ctx.host_write_async(*writer, 0, size, host_data.data()).get() == size);
+  CHECK(cucascade::io::sync_wait(ctx.host_write_async(*writer, 0, size, host_data.data())) == size);
   CHECK(requests_started(ctx) == counts{0, 1});
   CHECK(affinity_of_thread("ur-g0-wr_worker") == std::vector<int>{cpu});
-  CHECK(ctx.device_write_async(*writer, size, size, device_source.get(), stream.ref()).get() ==
-        size);
+  CHECK(cucascade::io::sync_wait(
+          ctx.device_write_async(*writer, size, size, device_source.get(), stream.ref())) == size);
   CHECK(requests_started(ctx) == counts{0, 2});
-  ctx.flush_async(*writer).get();
+  cucascade::io::sync_wait(ctx.flush_async(*writer));
   CHECK(requests_started(ctx) == counts{0, 3});
 
   // ... and reactor 0 reads.
   auto reader = ctx.open_io_object(path.str());
   std::vector<std::uint8_t> host_out(size);
-  CHECK(ctx.host_read_async_io(*reader, 0, size, host_out.data()).get() == size);
+  CHECK(cucascade::io::sync_wait(ctx.host_read_async_io(*reader, 0, size, host_out.data())) ==
+        size);
   CHECK(requests_started(ctx) == counts{1, 3});
   CHECK(host_out == host_data);
   device_bytes device_out{std::vector<std::uint8_t>(size)};
-  CHECK(ctx.device_read_async_io(*reader, size, size, device_out.get(), stream.ref()).get() ==
-        size);
+  CHECK(cucascade::io::sync_wait(
+          ctx.device_read_async_io(*reader, size, size, device_out.get(), stream.ref())) == size);
   CHECK(requests_started(ctx) == counts{2, 3});
   CHECK(host_copy_of(device_out, size) == device_data);
   ctx.shutdown();
@@ -1670,7 +1771,8 @@ TEST_CASE("uring per-GPU pool starts a write reactor with its first write", "[io
 
   SECTION("which reserves the writer's staging")
   {
-    CHECK(ctx.host_write_async(*writer, 0, data.size(), data.data()).get() == data.size());
+    CHECK(cucascade::io::sync_wait(ctx.host_write_async(*writer, 0, data.size(), data.data())) ==
+          data.size());
     CHECK(pinned() == reading + (reading - idle));
     CHECK(read_back(ctx, path.str()) == data);
     ctx.shutdown();
@@ -1678,7 +1780,8 @@ TEST_CASE("uring per-GPU pool starts a write reactor with its first write", "[io
   SECTION("but not once the pool is shut down")
   {
     ctx.shutdown();
-    CHECK_THROWS(ctx.host_write_async(*writer, 0, data.size(), data.data()).get());
+    CHECK_THROWS(
+      cucascade::io::sync_wait(ctx.host_write_async(*writer, 0, data.size(), data.data())));
     CHECK(pinned() == reading);
   }
 }
@@ -1697,18 +1800,89 @@ TEST_CASE("uring per-GPU pool spreads the reads of a GPU over its read reactors"
   auto writer     = ctx.open_io_object_for_write(path.str());
   auto const size = MiB + 3;
   auto const data = pattern(size, 420);
-  CHECK(ctx.host_write_async(*writer, 0, size, data.data()).get() == size);
+  CHECK(cucascade::io::sync_wait(ctx.host_write_async(*writer, 0, size, data.data())) == size);
   CHECK(requests_started(ctx) == counts{0, 0, 0, 1});
 
   auto reader = ctx.open_io_object(path.str());
   for (int i = 0; i < 6; ++i) {
     device_bytes out{std::vector<std::uint8_t>(size)};
-    CHECK(ctx.device_read_async_io(*reader, 0, size, out.get(), stream.ref()).get() == size);
+    CHECK(cucascade::io::sync_wait(
+            ctx.device_read_async_io(*reader, 0, size, out.get(), stream.ref())) == size);
     CHECK(host_copy_of(out, size) == data);
   }
   // Idle readers tie on backlog, so the rotation serves them in turn.
   CHECK(requests_started(ctx) == counts{2, 2, 2, 1});
   ctx.shutdown();
+}
+
+TEST_CASE("uring cancellation survives worker OOM growing the idle gate pool",
+          "[io][uring][write][oom]")
+{
+  using namespace std::chrono_literals;
+  if (cucascade::test::run_in_child("CUCASCADE_URING_GATE_OOM_CHILD", 45s)) { return; }
+  constexpr std::size_t bytes = IO_BLOCK_SIZE;
+  scratch_path target;
+  std::shared_ptr<local_io_object> writer =
+    uring_reactor::create_io_object_for_write(target.str(), {});
+  scratch_path probe;
+  probe.fill(pattern(bytes, 3));
+  std::shared_ptr<local_io_object> reader = uring_reactor::create_io_object(probe.str());
+  device_bytes source{pattern(bytes, 4)};
+  cuda_stream stream;
+  staging_resource staging;
+  unsigned callbacks      = 0;
+  bool published          = false;
+  std::size_t failures    = 0;
+  std::size_t failed_size = 0;
+  std::uint8_t byte       = 0;
+  uring_reactor reactor{staging.context(), "gate-oom"};
+  reactor.start();
+  cucascade::test::stream_gate hold{stream.get()};
+  hold.arm();
+  REQUIRE(hold.wait_entered(5s));
+
+  // The first return fills the cold pool's one idle slot. The second callback
+  // arms the worker's allocator for the return itself. The third disarms it.
+  auto callback =
+    std::make_shared<cucascade::io::prepared_io_completion>([&](auto, bool success) noexcept {
+      thread_local std::optional<cucascade::test::scoped_allocation_counter> fault;
+      published |= success;
+      if (++callbacks == 2) {
+        fault.emplace().fail_from(1);
+      } else if (callbacks == 3 && fault) {
+        failures    = fault->failed();
+        failed_size = fault->last_failed_size();
+        fault.reset();
+      }
+    });
+  std::vector<cucascade::io::prepared_io_slice> slices;
+  for (std::size_t i = 0; i < 3; ++i) {
+    slices.push_back(cucascade::io::make_device_write_slice(
+      range{i * bytes, bytes}, source.get(), stream.ref(), 0));
+    slices.back().on_complete = callback;
+  }
+  auto writes      = cucascade::io::grouped_io_request::create(writer, std::move(slices));
+  auto coordinator = writes->coordinator;
+  auto stopped     = coordinator->get_future();
+  reactor.enqueue(std::move(writes));
+
+  // Wait for a later host request on the same queue, so all three events are in flight.
+  std::vector<cucascade::io::prepared_io_slice> marker;
+  marker.emplace_back(range{0, 1}, cucascade::io::host_buffer{&byte});
+  auto read = cucascade::io::grouped_io_request::create(reader, std::move(marker));
+  auto done = read->coordinator->get_future();
+  reactor.enqueue(std::move(read));
+  REQUIRE(std::move(done).get(5s) == 1);
+  REQUIRE(reactor.queued_bytes() == 3 * bytes);
+  coordinator->request_stop();
+  REQUIRE(std::move(stopped).get(5s) == 0);
+  REQUIRE(coordinator->settled_as_stopped());
+  CHECK(reactor.queued_bytes() == 0);
+  CHECK(callbacks == 3);
+  CHECK_FALSE(published);
+  CHECK(failures == 1);
+  CHECK(failed_size == 2 * sizeof(void*));
+  CHECK(target.contents().empty());
 }
 
 TEST_CASE("a uring reactor that was shut down can be started again", "[io][uring]")
@@ -1744,8 +1918,8 @@ TEST_CASE("a uring context that was shut down can be started again", "[io][uring
     auto writer = ctx->open_io_object_for_write(path.str());
     // Timed: a context that stayed shut down would never serve the write.
     CHECK(
-      ctx->host_write_async(*writer, 0, data.size(), data.data()).get(std::chrono::seconds{10}) ==
-      data.size());
+      cucascade::test::sync_wait_for(ctx->host_write_async(*writer, 0, data.size(), data.data()),
+                                     std::chrono::seconds{10}) == data.size());
     CHECK(read_back(*ctx, path.str()) == data);
     ctx->shutdown();
   }
@@ -1801,10 +1975,9 @@ TEST_CASE("uring per-GPU pool sends a device request to the reactors of its GPU"
     written.push_back(pattern(size, 500 + static_cast<std::size_t>(gpu)));
     device_bytes source{written.back()};
     cuda_stream stream;
-    CHECK(ctx
-            .device_write_async(
-              *writer, static_cast<std::size_t>(gpu) * size, size, source.get(), stream.ref())
-            .get() == size);
+    CHECK(cucascade::io::sync_wait(ctx.device_write_async(
+            *writer, static_cast<std::size_t>(gpu) * size, size, source.get(), stream.ref())) ==
+          size);
   }
   // Reactors 2i and 2i + 1 read and write for GPU i (one reader per GPU).
   CHECK(requests_started(ctx) == counts{0, 1, 0, 1});
@@ -1814,10 +1987,8 @@ TEST_CASE("uring per-GPU pool sends a device request to the reactors of its GPU"
     REQUIRE(cudaSetDevice(gpu) == cudaSuccess);
     device_bytes out{std::vector<std::uint8_t>(size)};
     cuda_stream stream;
-    CHECK(ctx
-            .device_read_async_io(
-              *reader, static_cast<std::size_t>(gpu) * size, size, out.get(), stream.ref())
-            .get() == size);
+    CHECK(cucascade::io::sync_wait(ctx.device_read_async_io(
+            *reader, static_cast<std::size_t>(gpu) * size, size, out.get(), stream.ref())) == size);
     CHECK(host_copy_of(out, size) == written[static_cast<std::size_t>(gpu)]);
   }
   CHECK(requests_started(ctx) == counts{1, 1, 1, 1});

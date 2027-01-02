@@ -15,7 +15,6 @@
  * limitations under the License.
  */
 
-#include <cucascade/exec/semi_future.hpp>
 #include <cucascade/io/templated_ioctx.hpp>
 
 #include <catch2/catch_all.hpp>
@@ -191,9 +190,9 @@ std::vector<cucascade::io::prepared_io_slice> host_slices(stub_io_object const& 
   return slices;
 }
 
-void check_error(cucascade::exec::semi_future<std::size_t> future, std::string_view message)
+void check_error(cucascade::io::bytes_sender sender, std::string_view message)
 {
-  CHECK_THROWS_WITH(std::move(future).get(),
+  CHECK_THROWS_WITH(cucascade::io::sync_wait(std::move(sender)),
                     Catch::Matchers::ContainsSubstring(std::string{message}));
 }
 
@@ -268,7 +267,7 @@ TEST_CASE("successful device dispatches do not fire the hook", "[io][hook]")
 
   auto future = ioctx.mixed_readv_async_io(*object, device_slices(*object, &byte));
 
-  CHECK(std::move(future).get() == object->size());
+  CHECK(cucascade::io::sync_wait(std::move(future)) == object->size());
   CHECK(ioctx.hook_calls() == 0);
 }
 

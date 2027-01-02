@@ -102,6 +102,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
     io/test_column_admission.cpp
     io/test_datasource_registry.cpp
     io/test_dispatch_failure_hook.cpp
+    io/test_io_sender.cpp
     io/test_io_utils.cpp
     io/test_object_cache.cpp
     io/test_object_identity.cpp
@@ -163,6 +164,13 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
       cucascade_io_tests PRIVATE io/cufile/test_cufile_api_optional.cpp
                                  io/cufile/test_cufile_ioctx.cpp)
   endif()
+  if(CUCASCADE_ENABLE_KVIKIO)
+    target_sources(
+      cucascade_io_tests PRIVATE io/uring/test_kvikio_local_ioctx.cpp
+                                 io/rest/test_kvikio_rest_ioctx.cpp)
+    target_compile_definitions(cucascade_io_tests
+                               PRIVATE CUCASCADE_ENABLE_KVIKIO)
+  endif()
 
   set_target_properties(cucascade_io_tests PROPERTIES CUDA_STANDARD 20
                                                       CUDA_STANDARD_REQUIRED ON)
@@ -176,6 +184,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_IO)
                                                    CUDA::cudart_static)
 
   add_test(NAME cucascade_io_tests COMMAND cucascade_io_tests)
+  set_tests_properties(cucascade_io_tests PROPERTIES TIMEOUT 600)
 endif()
 
 if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)
@@ -211,6 +220,10 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)
               cudf/test_dispose_eviction.cpp
               cudf/test_explicit_eviction.cpp
               cudf/test_write_cache_invalidation.cpp)
+    if(CUCASCADE_ENABLE_KVIKIO)
+      target_sources(cucascade_cudf_tests
+                     PRIVATE cudf/test_kvikio_local_reads.cpp)
+    endif()
   endif()
 
   set_target_properties(cucascade_cudf_tests
@@ -233,6 +246,7 @@ if(NOT CUCASCADE_TOPOLOGY_ONLY AND CUCASCADE_BUILD_CUDF)
 
   # Register tests with CTest
   add_test(NAME cucascade_cudf_tests COMMAND cucascade_cudf_tests)
+  set_tests_properties(cucascade_cudf_tests PROPERTIES TIMEOUT 600)
 endif()
 
 # Create topology discovery test executable

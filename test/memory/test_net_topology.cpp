@@ -398,6 +398,55 @@ TEST_CASE("NUMA node and online CPU sets", "[net_topology]")
   CHECK(cpus_of_numa_node(-1, host.roots()).empty());
 }
 
+TEST_CASE("NIC link speed discovery from sysfs and EC2 ENA DMI fallback", "[net_topology]")
+{
+  SECTION("positive sysfs /speed wins over DMI")
+  {
+    fake_host host;
+    host.online("0-15");
+    host.node(0, "0-15");
+    host.nic("eth0", "0000:27:00.0", 0, 9001, 8, std::vector<int>{});
+    host.write("sys/class/net/eth0/speed", "200000\n");
+    host.write("sys/devices/pci0000:00/0000:27:00.0/vendor", "0x1d0f\n");
+    host.write("sys/devices/virtual/dmi/id/sys_vendor", "Amazon EC2\n");
+    host.write("sys/devices/virtual/dmi/id/product_name", "g7.8xlarge\n");
+    auto const nic = discover_nic("eth0", host.roots());
+    REQUIRE(nic.has_value());
+    CHECK(nic->is_aws_ena);
+    CHECK(nic->link_speed_mbps == 200'000u);
+  }
+  SECTION("AWS ENA NIC with unreadable/-1 speed falls back to EC2 DMI table")
+  {
+    fake_host host;
+    host.online("0-95");
+    host.node(0, "0-95");
+    host.nic("enp39s0", "0000:27:00.0", 0, 9001, 16, std::vector<int>{});
+    host.write("sys/class/net/enp39s0/speed", "-1\n");
+    host.write("sys/devices/pci0000:00/0000:27:00.0/vendor", "0x1d0f\n");
+    host.write("sys/devices/virtual/dmi/id/sys_vendor", "Amazon EC2\n");
+    host.write("sys/devices/virtual/dmi/id/product_name", "g7.24xlarge\n");
+    auto const nic = discover_nic("enp39s0", host.roots());
+    REQUIRE(nic.has_value());
+    CHECK(nic->is_aws_ena);
+    CHECK(nic->link_speed_mbps == 350'000u);
+  }
+  SECTION("non-ENA interface does not use EC2 DMI fallback")
+  {
+    fake_host host;
+    host.online("0-15");
+    host.node(0, "0-15");
+    host.nic("veth0", "0000:27:00.0", 0, 1500, 2, std::vector<int>{});
+    host.write("sys/class/net/veth0/speed", "-1\n");
+    host.write("sys/devices/pci0000:00/0000:27:00.0/vendor", "0x15b3\n");
+    host.write("sys/devices/virtual/dmi/id/sys_vendor", "Amazon EC2\n");
+    host.write("sys/devices/virtual/dmi/id/product_name", "g7.24xlarge\n");
+    auto const nic = discover_nic("veth0", host.roots());
+    REQUIRE(nic.has_value());
+    CHECK_FALSE(nic->is_aws_ena);
+    CHECK(nic->link_speed_mbps == 0u);
+  }
+}
+
 TEST_CASE("discovery on this host (informational)", "[net_topology]")
 {
   auto const iface = select_egress_interface("");

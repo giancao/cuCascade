@@ -21,12 +21,12 @@
 #include <cucascade/exec/completion_controller.hpp>
 #include <cucascade/exec/cuda_event_completion_poll.hpp>
 #include <cucascade/exec/invocable.hpp>
-#include <cucascade/exec/semi_future.hpp>
 #include <cucascade/exec/thread_pool.hpp>
 #include <cucascade/io/cache/config.hpp>
 #include <cucascade/io/cache/metadata_store.hpp>
 #include <cucascade/io/cache/types.hpp>
 #include <cucascade/io/concurrent_queue.hpp>
+#include <cucascade/io/io_sender.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -47,6 +47,14 @@
 #include <unordered_map>
 #include <variant>
 #include <vector>
+
+namespace cucascade::io::rest {
+class kvikio_rest_ioctx;
+}
+
+namespace cucascade::io::uring {
+class kvikio_local_ioctx;
+}
 
 namespace cucascade::io {
 class ioctx;
@@ -310,12 +318,15 @@ class cache_handle {
 //   Level 2: cache_generation::mtx   — protects one generation's slot table
 //   (independent): chunk_state atomics — lock-free
 
-class fs_cache {
+class fs_cache : public std::enable_shared_from_this<fs_cache> {
   // The cache only accepts new prefetch requests through
   // datasource::fadvise (or advising_reader, which is its cudf-free counterpart) — that's the
   // entry point for the fadvise(scan_stage) protocol.  Friending them
   // keeps insert() out of the public API while still letting
   // fadvise dispatch through it.
+  friend class cucascade::io::ioctx;
+  friend class cucascade::io::rest::kvikio_rest_ioctx;
+  friend class cucascade::io::uring::kvikio_local_ioctx;
   friend class cucascade::io::datasource;
   friend class cucascade::io::advising_reader;
   friend class cache_handle;
@@ -324,6 +335,9 @@ class fs_cache {
  public:
   using byte_range = cucascade::io::byte_range;
 
+  /// A caller owning a cache directly (e.g. on the stack) must keep it alive
+  /// through start() and completion of all reads. A shared cache can instead
+  /// reject a pending read if its owner shuts it down before start().
   fs_cache(cucascade::memory::memory_reservation_manager& reservation_manager,
            ioctx* io_ctx,
            const config& cfg,
@@ -344,7 +358,8 @@ class fs_cache {
   // @p priority on the reads below is the reactor queue tier for whatever the
   // cache cannot serve itself (see @ref io_priority); @c automatic resolves to
   // high for every form (these are demand reads).  Only the cache's own
-  // prefetch runs low.
+  // prefetch runs low. For all async reads, a non-null handle must stay
+  // valid at the same address until start() returns.
 
   [[nodiscard]] std::size_t host_read(const io_object& obj,
                                       size_t offset,
@@ -353,44 +368,50 @@ class fs_cache {
                                       cache_handle* handle = nullptr,
                                       io_priority priority = io_priority::automatic);
 
-  [[nodiscard]] exec::semi_future<std::size_t> host_read_async(
+  [[nodiscard]] bytes_sender host_read_async(
     const io_object& obj,
     size_t offset,
     size_t size,
     uint8_t* dst,
     cache_handle* handle = nullptr,
-    io_priority priority = io_priority::automatic);
+    io_priority priority = io_priority::automatic) noexcept;
 
-  [[nodiscard]] exec::semi_future<std::size_t> device_read_async(
+  [[nodiscard]] bytes_sender device_read_async(
     const io_object& obj,
     size_t offset,
     size_t size,
     uint8_t* device_ptr,
     ::cuda::stream_ref stream,
     cache_handle* handle = nullptr,
-    io_priority priority = io_priority::automatic);
+    io_priority priority = io_priority::automatic) noexcept;
 
   /// Vectored form of @ref device_read_async: each range is served from the
   /// cache where it is populated, loaded through the cache where it can be, and
   /// bounced through the backend otherwise — all in one dispatch. Reports the
   /// clamped logical byte count once both backend work and cache-resident H2D
   /// copies have passed their CUDA completion points.
-  [[nodiscard]] exec::semi_future<std::size_t> device_read_ranges_async(
+  ///
+  /// When @p handle is non-null, it must remain valid in place until start()
+  /// returns.
+  [[nodiscard]] bytes_sender device_read_ranges_async(
     const io_object& obj,
     std::span<const slice> slices,
     ::cuda::stream_ref stream,
     cache_handle* handle = nullptr,
-    io_priority priority = io_priority::automatic);
+    io_priority priority = io_priority::automatic) noexcept;
 
   /// Vectored form of @ref host_read_async: each range is served from the cache
   /// where populated, claimed and populated when possible, and read directly
   /// into the caller buffer otherwise. Reports the clamped logical byte count
   /// once every physical operation has settled.
-  [[nodiscard]] exec::semi_future<std::size_t> host_read_ranges_async(
+  ///
+  /// When @p handle is non-null, it must remain valid in place until start()
+  /// returns.
+  [[nodiscard]] bytes_sender host_read_ranges_async(
     const io_object& obj,
     std::span<const slice> slices,
     cache_handle* handle = nullptr,
-    io_priority priority = io_priority::automatic);
+    io_priority priority = io_priority::automatic) noexcept;
 
   /// Issue prefetch IO for @p handle's request.  @p on_done fires exactly once
   /// with the outcome — inline when no IO is issued, otherwise from the IO
@@ -521,11 +542,15 @@ class fs_cache {
 
   /// Cumulative counts since the cache was created.
   struct counters_snapshot {
-    uint64_t n_reads{0};    ///< device read requests served by the cache
-    uint64_t hits{0};       ///< chunks served from the cache
-    uint64_t h2d{0};        ///< chunks (re)loaded via host-to-device IO
-    uint64_t misses{0};     ///< chunks read without the cache
-    uint64_t evictions{0};  ///< chunks evicted back to the pool
+    uint64_t n_reads{0};                 ///< device read requests served by the cache
+    uint64_t hits{0};                    ///< chunks served from the cache
+    uint64_t h2d{0};                     ///< chunks (re)loaded via host-to-device IO
+    uint64_t misses{0};                  ///< chunks read without the cache
+    uint64_t evictions{0};               ///< chunks evicted back to the pool
+    uint64_t staging_reclaim_nudges{0};  ///< pressure sweeps that nudged idle staging reclaim
+    uint64_t evictions_avoided_by_staging_reclaim{0};  ///< sweeps avoided after staging freed RAM
+    uint64_t evictions_with_staging_held{0};           ///< sweeps run while staging held > 0 B
+    uint64_t peak_staging_bytes_at_eviction{0};        ///< peak staging bytes seen during eviction
   };
 
   /// The cumulative counters that @ref summary reports, for a caller that wants numbers.
@@ -626,6 +651,19 @@ class fs_cache {
 
  private:
   struct cached_copy_retirement;
+  class cache_host_read_source;
+  class cache_device_read_source;
+
+  /// Idempotent shutdown invoked by owner ioctx::shutdown_cache() / ~ioctx() / ~fs_cache().
+  void shutdown() noexcept;
+
+  /// Private friend helper for datasource::prefetch_async to retain a shared reference to the
+  /// request's consumer_stage before invoking prefetch() (D4-B-06).
+  [[nodiscard]] static std::shared_ptr<consumer_stage> consumer_stage_of(
+    cache_handle const& handle) noexcept
+  {
+    return handle._req.consumer;
+  }
 
   /// @param bridge_gaps Fuse ranges whose gap is within the backend's merge gap, as a prefetch
   ///        of a scan wants. Advice that names exactly the ranges to keep passes false, so the
@@ -715,7 +753,7 @@ class fs_cache {
   /// in a transient stage with waiters asleep on it.
   static void drain_and_abandon(request_queue_type& queue) noexcept;
 
-  void evict_loop(const std::stop_token& st);
+  void evict_loop(const std::stop_token& st, std::weak_ptr<ioctx> const& staging_ctx);
 
   /// Teardown-only final sweep: hand every still-resident chunk buffer back to
   /// @c _pool before it is destroyed. @c evict_loop breaks out on the stop
@@ -754,6 +792,8 @@ class fs_cache {
   bool const _armed;
 
   std::atomic<bool> _shutting_down{false};
+  std::atomic<bool> _shutdown_started{false};
+  std::atomic<bool> _shutdown_done{false};
 
   std::atomic<uint32_t> _ticker{0};  // see prefetch_stats::snapshot for layout
 
@@ -766,6 +806,10 @@ class fs_cache {
     std::atomic<uint64_t> h2d{0};        // chunks (re)loaded via host->device IO (mark_loading)
     std::atomic<uint64_t> misses{0};     // chunks read fresh (missing / not yet usable)
     std::atomic<uint64_t> evictions{0};  // chunks evicted back to the pool
+    std::atomic<uint64_t> staging_reclaim_nudges{0};
+    std::atomic<uint64_t> evictions_avoided_by_staging_reclaim{0};
+    std::atomic<uint64_t> evictions_with_staging_held{0};
+    std::atomic<uint64_t> peak_staging_bytes_at_eviction{0};
   };
   [[nodiscard]] counters_snapshot sample_counters() const noexcept;
   [[nodiscard]] static std::string format_summary(counters_snapshot const& sample,
@@ -791,8 +835,11 @@ class fs_cache {
 
   [[nodiscard]] exec::completion_controller::slot acquire_inflight_io() noexcept;
 
-  /// Block until every issued prefetch IO has run its completion.  Closes
-  /// @ref _inflight_io, so it is a teardown step and not repeatable.
+  /// Reject new work without waiting for a possibly reentrant completion.
+  void close_inflight_io() noexcept;
+
+  /// Close admission permanently and wait for outstanding cache IO, including
+  /// pure device hits. Repeated calls wait on the same completion token.
   void drain_inflight_io() noexcept;
 
   std::jthread _evictor_thread;
@@ -812,17 +859,18 @@ class fs_cache {
     _generations_by_path;
   std::shared_ptr<std::shared_mutex> _retire_mtx;
 
-  /// One stream-ordered ticket frontier replaces a CUDA event per cached-copy
-  /// batch. The bounded waiter pool drives that frontier so an all-hit read
-  /// future can settle even when no later cache operation arrives to drain it.
+  /// The bounded waiter pool advances one ticket frontier per named stream
+  /// so an all-hit read can settle even when no later cache operation arrives.
   /// Declared before the waiters so their threads stop before its destructor.
   exec::cuda_event_completion_poll _completion_poll;
-  /// Cache-hit retirements tracked by their own event (per-thread default
-  /// stream; see retire_pins_after_stream), polled by every waiter.  Room for an
+  /// Cache-hit retirements tracked by their own event (legacy and per-thread
+  /// default streams; see retire_pins_after_stream), polled by every waiter.  Room for an
   /// entry is reserved before its copies are enqueued, so adding it never throws.
   std::mutex _event_retirements_mutex;
   std::vector<std::shared_ptr<cached_copy_retirement>> _event_retirements;
   std::size_t _event_retirements_reserved{0};
+  /// Test-only override for default-stream cudaEventQuery status (0 == cudaSuccess / disabled).
+  std::atomic<int> _event_query_override{0};
   exec::static_thread_pool _completion_waiters{2, "cache_complete"};
 };
 

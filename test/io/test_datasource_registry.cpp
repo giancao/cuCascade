@@ -260,3 +260,40 @@ TEST_CASE("cufile backend is refused by a build without cuFile", "[io][registry]
                   std::invalid_argument);
 }
 #endif
+
+TEST_CASE("kvikio provider validation in io_context_registry (R10)", "[io][registry][kvikio]")
+{
+#ifdef CUCASCADE_ENABLE_KVIKIO
+  CHECK(cucascade::io::kvikio_available());
+#else
+  CHECK_FALSE(cucascade::io::kvikio_available());
+#endif
+
+  memory_reservation_manager manager(std::vector<memory_space_config>{
+    disk_memory_space_config{.disk_id = 0, .memory_capacity = 1UL << 20, .mount_paths = "/tmp"}});
+
+  // backend=cufile cannot be combined with provider=kvikio in any build.
+  {
+    io_config bad{};
+    bad.backend  = io_backend::cufile;
+    bad.provider = cucascade::io::io_provider_type::kvikio;
+    CHECK_THROWS_AS(io_context_registry(bad, manager), std::invalid_argument);
+  }
+
+#ifndef CUCASCADE_ENABLE_KVIKIO
+  // OFF build must reject provider=kvikio at both registry and factory entry points.
+  {
+    io_config kv{};
+    kv.backend  = io_backend::native;
+    kv.provider = cucascade::io::io_provider_type::kvikio;
+    CHECK_THROWS_AS(io_context_registry(kv, manager), std::invalid_argument);
+    CHECK(cucascade::io::make_uring_ioctx_factory(manager)(kv) == nullptr);
+    kv.object_store.endpoint   = "http://127.0.0.1:9";
+    kv.object_store.region     = "us-east-1";
+    kv.object_store.access_key = "ak";
+    kv.object_store.secret_key = "sk";
+    CHECK(cucascade::io::make_rest_ioctx_factory(manager)(kv) == nullptr);
+    CHECK(cucascade::io::planned_rest_host_staging_bytes(kv, manager) == 0);
+  }
+#endif
+}

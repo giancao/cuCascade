@@ -20,6 +20,7 @@
 #include <cucascade/cuda/stream.hpp>
 #include <cucascade/memory/common.hpp>
 #include <cucascade/memory/config.hpp>
+#include <cucascade/memory/lifetime_domain.hpp>
 #include <cucascade/memory/memory_space.hpp>
 
 #include <rmm/cuda_device.hpp>
@@ -268,6 +269,10 @@ class memory_reservation_manager {
    */
   void shutdown();
 
+  /// Lifetime domain coordinating deferred I/O context teardown and active HOST
+  /// staging-block borrows against this manager's destruction.
+  [[nodiscard]] lifetime_domain& get_lifetime_domain() noexcept { return _lifetime_domain; }
+
  private:
   memory_space* get_mutable_memory_space(Tier tier, int32_t device_id);
   std::vector<memory_space*> get_mutable_memory_space(std::span<memory_space_id> ids);
@@ -276,6 +281,10 @@ class memory_reservation_manager {
 
   // Storage for memory_space instances (owned by the manager)
   std::vector<std::unique_ptr<memory_space>> _memory_spaces;
+
+  // Declared after _memory_spaces so C++ reverse destruction also drains borrows
+  // before HOST memory spaces are destroyed (and ~memory_reservation_manager drains explicitly).
+  lifetime_domain _lifetime_domain;
 
   // Fast lookups
   std::vector<memory_space*> _memory_space_views;

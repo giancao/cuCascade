@@ -128,20 +128,34 @@ TEST_CASE("every REST write entry point is not yet implemented", "[io][rest][wri
     require_not_implemented([&] { base.host_write(*object, 0, host.size(), host.data()); },
                             "host_write");
     require_not_implemented(
-      [&] { std::ignore = base.host_write_async(*object, 0, host.size(), host.data()).get(); },
+      [&] {
+        std::ignore =
+          cucascade::io::sync_wait(base.host_write_async(*object, 0, host.size(), host.data()));
+      },
       "write");
     require_not_implemented(
-      [&] { std::ignore = base.device_write_async(*object, 0, 16, device, stream).get(); },
+      [&] {
+        std::ignore =
+          cucascade::io::sync_wait(base.device_write_async(*object, 0, 16, device, stream));
+      },
       "write");
-    require_not_implemented([&] { std::ignore = base.host_writev_async(*object, segment).get(); },
-                            "write");
     require_not_implemented(
-      [&] { std::ignore = base.device_writev_async(*object, dev_seg, stream).get(); }, "write");
+      [&] { std::ignore = cucascade::io::sync_wait(base.host_writev_async(*object, segment)); },
+      "write");
     require_not_implemented(
-      [&] { std::ignore = base.mixed_writev_async(*object, segment, dev_seg, stream).get(); },
+      [&] {
+        std::ignore = cucascade::io::sync_wait(base.device_writev_async(*object, dev_seg, stream));
+      },
+      "write");
+    require_not_implemented(
+      [&] {
+        std::ignore =
+          cucascade::io::sync_wait(base.mixed_writev_async(*object, segment, dev_seg, stream));
+      },
       "write");
     require_not_implemented([&] { base.flush(*object); }, "flush");
-    require_not_implemented([&] { base.flush_async(*object).get(); }, "flush_async");
+    require_not_implemented([&] { cucascade::io::sync_wait(base.flush_async(*object)); },
+                            "flush_async");
   }
 
   SECTION("direct backend hooks")
@@ -151,21 +165,27 @@ TEST_CASE("every REST write entry point is not yet implemented", "[io][rest][wri
     std::vector<prepared_io_slice> slices;
     slices.push_back(cucascade::io::make_host_write_slice(range{0, host.size()}, host.data()));
     require_not_implemented(
-      [&] { std::ignore = context->mixed_writev_async_io(*object, std::move(slices)).get(); },
+      [&] {
+        std::ignore =
+          cucascade::io::sync_wait(context->mixed_writev_async_io(*object, std::move(slices)));
+      },
       "mixed_writev_async");
     require_not_implemented([&] { context->flush_io(*object); }, "flush");
     require_not_implemented(
-      [&] { context->flush_async_io(*object, cucascade::io::io_priority::high).get(); },
+      [&] {
+        cucascade::io::sync_wait(
+          context->flush_async_io(*object, cucascade::io::io_priority::high));
+      },
       "flush_async");
   }
 
   SECTION("zero-size writes stay no-ops")
   {
     CHECK(base.host_write(*object, 0, 0, nullptr) == 0);
-    CHECK(base.host_write_async(*object, 0, 0, nullptr).get() == 0);
-    CHECK(base.device_write_async(*object, 0, 0, nullptr, stream).get() == 0);
-    CHECK(base.host_writev_async(*object, {}).get() == 0);
-    CHECK(base.mixed_writev_async(*object, {}, {}, stream).get() == 0);
+    CHECK(cucascade::io::sync_wait(base.host_write_async(*object, 0, 0, nullptr)) == 0);
+    CHECK(cucascade::io::sync_wait(base.device_write_async(*object, 0, 0, nullptr, stream)) == 0);
+    CHECK(cucascade::io::sync_wait(base.host_writev_async(*object, {})) == 0);
+    CHECK(cucascade::io::sync_wait(base.mixed_writev_async(*object, {}, {}, stream)) == 0);
   }
 
   require_no_traffic(server);

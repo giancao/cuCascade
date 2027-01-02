@@ -44,6 +44,9 @@
 namespace cucascade {
 namespace memory {
 
+class lifetime_domain;
+class memory_reservation_manager;
+
 // TODO: this doesn't handle multiple numa domains yet. We need to make our own
 // pinned allocator that allocates numa local memory and then registers it with cuda
 
@@ -303,6 +306,12 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
   [[nodiscard]] rmm::device_async_resource_ref get_upstream_resource() noexcept;
 
   /**
+   * @brief Owning @ref lifetime_domain if this resource is managed by a
+   *        @ref memory_reservation_manager, or nullptr for standalone resources.
+   */
+  [[nodiscard]] lifetime_domain* get_lifetime_domain() const noexcept { return _lifetime_domain; }
+
+  /**
    * @brief Get total reserved bytes.
    * @return return total reserved bytes in the fixed memory resource
    */
@@ -518,9 +527,13 @@ class fixed_size_host_memory_resource : public chunked_resource_info {
     chunked_reserved_area* const arena;  ///< alive while it is registered
     std::atomic<int64_t> allocated_bytes{0};
   };
+  friend class memory_reservation_manager;
+  void set_lifetime_domain(lifetime_domain* domain) noexcept { _lifetime_domain = domain; }
+
   /// Live reservations by uuid.  Not by address: a released reservation's address can be reused by
   /// a new one.
   std::unordered_map<std::size_t, allocation_tracker> _active_reservations;
+  lifetime_domain* _lifetime_domain{nullptr};
 };
 
 using fixed_multiple_blocks_allocation =

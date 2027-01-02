@@ -158,6 +158,16 @@ namespace cucascade::io::cache {
 /// fadvise / prepare_prefetch, so a test can hold the handles and inspect
 /// their chunks.
 struct fs_cache_test_access {
+  static void detach_copy_lane(fs_cache& cache, cudaStream_t stream, int device)
+  {
+    exec::detail::device_lanes::get(cache._completion_poll, stream, device).detach();
+  }
+
+  static void set_event_query_override(fs_cache& cache, cudaError_t status) noexcept
+  {
+    cache._event_query_override.store(static_cast<int>(status), std::memory_order_release);
+  }
+
   /// @p gpu_id selects the request's preferred NUMA node through the cache's topology, as
   /// @c datasource::fadvise does for the scan's device.
   static cache_handle request(fs_cache& cache,

@@ -228,6 +228,7 @@ std::shared_ptr<io::ioctx> make_disk_io_context(disk_io_context_options const& o
   if (!context) {
     throw std::runtime_error("make_disk_io_context: failed to build the io context");
   }
+  context->set_attribution_role(io::io_attribution_role::disk_spill);
   context->start();
   return context;
 }

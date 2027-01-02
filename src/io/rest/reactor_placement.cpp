@@ -216,15 +216,17 @@ reactor_placement place_current_reactor_thread(rest_pool_plan const& plan,
 {
   reactor_placement placed;
   try {
-    if (reactor_index < plan.pin_cpus.size()) {
-      std::array<int, 1> const cpu{plan.pin_cpus[reactor_index]};
-      // The plan was intersected with the planning thread's affinity; this thread may have
-      // inherited a narrower one (started from another thread).  Never widen it: a CPU outside
-      // this thread's own mask leaves it unpinned.
+    if (plan.shared_mask || reactor_index < plan.pin_cpus.size()) {
       auto const inherited = tu::get_current_thread_affinity();
-      bool const allowed = std::find(inherited.begin(), inherited.end(), cpu[0]) != inherited.end();
-      if (allowed && tu::set_current_thread_affinity(std::span<int const>{cpu})) {
-        placed.cpu    = cpu[0];
+      auto const pins      = std::span<int const>{plan.pin_cpus};
+      auto const target =
+        plan.shared_mask ? intersect_in_order(plan.pin_cpus, inherited) : std::vector<int>{};
+      auto const mask =
+        plan.shared_mask ? std::span<int const>{target} : pins.subspan(reactor_index, 1);
+      if (!mask.empty() &&
+          (plan.shared_mask || std::ranges::find(inherited, mask.front()) != inherited.end()) &&
+          tu::set_current_thread_affinity(mask)) {
+        placed.cpu    = mask.size() == 1 ? mask.front() : -1;
         placed.pinned = true;
         for (int const c : inherited) {
           if (std::find(plan.pin_cpus.begin(), plan.pin_cpus.end(), c) == plan.pin_cpus.end()) {

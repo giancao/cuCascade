@@ -382,6 +382,10 @@ struct device_buffer {
   std::shared_ptr<void> stream_owner;
 };
 
+namespace detail {
+std::size_t& completion_callback_scope_depth() noexcept;
+}  // namespace detail
+
 class prepared_io_completion final {
  public:
   using callback_type = exec::invocable<void(std::span<cache::cached_chunk* const>, bool) noexcept>;
@@ -396,6 +400,10 @@ class prepared_io_completion final {
 
   void operator()(std::span<cache::cached_chunk* const> chunks, bool success) noexcept
   {
+    struct scope_guard {
+      scope_guard() noexcept { ++detail::completion_callback_scope_depth(); }
+      ~scope_guard() noexcept { --detail::completion_callback_scope_depth(); }
+    } const cb_guard;
     std::lock_guard lock(_mutex);
     _callback(chunks, success);
   }
@@ -446,6 +454,9 @@ struct prepared_io_slice {
   /// Read (default), write or flush.  A write slice carries exactly one source:
   /// a contiguous host buffer or a device buffer, which the reactor only reads.
   io_op_kind kind{io_op_kind::read};
+  /// True only for slices originated by @c fs_cache::submit_prefetch, for exact
+  /// demand-vs-prefetch byte attribution independent of @c priority.
+  bool is_prefetch{false};
 
   prepared_io_slice() noexcept = default;
   explicit prepared_io_slice(range r, host_buffer h) noexcept : rng(r), h_buffer(std::move(h)) {}

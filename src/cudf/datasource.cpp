@@ -18,11 +18,10 @@
 
 #include <cucascade/cudf/datasource.hpp>
 #include <cucascade/error.hpp>
-#include <cucascade/exec/semi_future.hpp>
-#include <cucascade/exec/try.hpp>
 #include <cucascade/io/byte_range.hpp>
 #include <cucascade/io/cache/fs_cache.hpp>
 #include <cucascade/io/details/std_future.hpp>
+#include <cucascade/io/io_errors.hpp>
 #include <cucascade/log/logging.hpp>
 
 #include <rmm/device_buffer.hpp>
@@ -101,8 +100,7 @@ bool datasource::is_device_read_preferred(size_t) const { return _io_ctx->suppor
 
 size_t datasource::host_read(size_t offset, size_t size, uint8_t* dst)
 {
-  return std::move(_io_ctx->host_read_async(*_io_object, offset, size, dst, &_prefetch_handle))
-    .get();
+  return io::sync_wait(_io_ctx->host_read_async(*_io_object, offset, size, dst, &_prefetch_handle));
 }
 
 std::unique_ptr<cudf::io::datasource::buffer> datasource::host_read(size_t offset, size_t size)
@@ -115,8 +113,8 @@ std::unique_ptr<cudf::io::datasource::buffer> datasource::host_read(size_t offse
 
 std::future<size_t> datasource::host_read_async(size_t offset, size_t size, uint8_t* dst)
 {
-  return bridge_semi_to_std(
-    [&] { return _io_ctx->host_read_async(*_io_object, offset, size, dst, &_prefetch_handle); });
+  return bridge_sender_to_std(
+    _io_ctx->host_read_async(*_io_object, offset, size, dst, &_prefetch_handle));
 }
 
 std::future<std::unique_ptr<cudf::io::datasource::buffer>> datasource::host_read_async(
@@ -145,8 +143,8 @@ size_t datasource::device_read(size_t offset, size_t size, uint8_t* dst, cudf_st
   auto const& message =
     nvtx3::registered_string_in<libcucascade_domain>::get<io_read_to_gpu_message>();
   nvtx_range const read_range{message, nvtx3::payload{static_cast<std::uint64_t>(size)}};
-  auto f = device_read_async(offset, size, dst, stream);
-  auto n = f.get();
+  auto n = io::sync_wait(
+    _io_ctx->device_read_async(*_io_object, offset, size, dst, stream, &_prefetch_handle));
   stream.sync();
   return n;
 }
@@ -157,35 +155,30 @@ std::future<size_t> datasource::device_read_async(size_t offset,
                                                   cudf_stream_type stream_arg)
 {
   ::cuda::stream_ref stream{stream_arg};
-  return bridge_semi_to_std([&] {
-    return _io_ctx->device_read_async(*_io_object, offset, size, dst, stream, &_prefetch_handle);
-  });
+  return bridge_sender_to_std(
+    _io_ctx->device_read_async(*_io_object, offset, size, dst, stream, &_prefetch_handle));
 }
 
-std::future<size_t> datasource::device_read_ranges_async(std::span<const slice> ranges,
-                                                         ::cuda::stream_ref stream,
-                                                         io_priority priority)
+bytes_sender datasource::device_read_ranges_async(std::span<const slice> ranges,
+                                                  ::cuda::stream_ref stream,
+                                                  io_priority priority) noexcept
 {
-  return bridge_semi_to_std([&] {
-    if (uses_fs_cache()) {
-      auto* cache = _io_ctx->cache();
-      return cache->device_read_ranges_async(
-        *_io_object, ranges, stream, &_prefetch_handle, priority);
-    }
-    return _io_ctx->device_readv_async_io(*_io_object, ranges, stream, priority);
-  });
+  if (uses_fs_cache()) {
+    auto* cache = _io_ctx->cache();
+    return cache->device_read_ranges_async(
+      *_io_object, ranges, stream, &_prefetch_handle, priority);
+  }
+  return _io_ctx->device_readv_async_io(*_io_object, ranges, stream, priority);
 }
 
-std::future<size_t> datasource::host_read_ranges_async(std::span<const slice> ranges,
-                                                       io_priority priority)
+bytes_sender datasource::host_read_ranges_async(std::span<const slice> ranges,
+                                                io_priority priority) noexcept
 {
-  return bridge_semi_to_std([&] {
-    if (uses_fs_cache()) {
-      auto* cache = _io_ctx->cache();
-      return cache->host_read_ranges_async(*_io_object, ranges, &_prefetch_handle, priority);
-    }
-    return _io_ctx->host_readv_async_io(*_io_object, ranges, priority);
-  });
+  if (uses_fs_cache()) {
+    auto* cache = _io_ctx->cache();
+    return cache->host_read_ranges_async(*_io_object, ranges, &_prefetch_handle, priority);
+  }
+  return _io_ctx->host_readv_async_io(*_io_object, ranges, priority);
 }
 
 std::unique_ptr<datasource> datasource::duplicate() const
@@ -211,9 +204,9 @@ void datasource::fadvise(std::span<const cudf::io::text::byte_range_info> ranges
   if (_prefetch_handle && _prefetch_handle.is_active()) {
     CUCASCADE_LOG_WARN(
       "datasource::fadvise: a cache_handle was already stored on "
-      "this datasource (path={}); cancelling the stale request.  Each scan "
+      "this datasource (path={}); keeping the active request.  Each scan "
       "should own a unique datasource.",
-      _io_object->object_path());
+      detail::diagnostic_path(_io_object->object_path()));
     return;
   }
 
@@ -256,34 +249,43 @@ prepare_result datasource::prepare_prefetch(bool wait_for_eviction)
 prefetch_refusal datasource::prefetch_async(
   exec::invocable<void(cache::prefetch_result) noexcept> on_done)
 {
+  auto invoke_inline_refusal = [&]() noexcept {
+    io::detail::defer_destroy_scope const guard;
+    io::detail::completion_callback_scope const cb_guard;
+    auto done = std::move(on_done);
+    if (done) { done({}); }
+  };
+
   if (!_prefetch_handle || !uses_fs_cache()) {
-    on_done({});
+    invoke_inline_refusal();
     return prefetch_refusal::no_cache;
   }
 
   if (_prefetch_handle.has_started_reading()) {
-    on_done({});
+    invoke_inline_refusal();
     return prefetch_refusal::consumer_ahead;
   }
 
   auto const producer = _prefetch_handle.producer_state();
   if (producer == cache::producer_stage::abandoned) {
-    on_done({});
+    invoke_inline_refusal();
     // Allocation pressure no longer abandons a request: prepare() leaves it
     // queued so readahead can evict and retry.  An abandoned request therefore
     // lost the race with its consumer (or was cancelled), not its buffers.
     return prefetch_refusal::other;
   }
   if (producer < cache::producer_stage::prepared) {
-    on_done({});
+    invoke_inline_refusal();
     return prefetch_refusal::other;
   }
+  auto consumer = cache::fs_cache::consumer_stage_of(_prefetch_handle);
   if (_io_ctx->cache()->prefetch(_prefetch_handle, std::move(on_done))) {
     return prefetch_refusal::issued;
   }
 
-  return _prefetch_handle.has_started_reading() ? prefetch_refusal::consumer_ahead
-                                                : prefetch_refusal::other;
+  return (consumer != nullptr && consumer->get() >= cache::consumer_stage::reading)
+           ? prefetch_refusal::consumer_ahead
+           : prefetch_refusal::other;
 }
 
 std::exception_ptr datasource::prefetch_failure() const noexcept

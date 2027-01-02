@@ -16,6 +16,7 @@
  * limitations under the License.
  */
 
+#include "log/log_test_utils.hpp"
 #include "utils/allocation_counter.hpp"
 
 #include <cucascade/io/column_admission.hpp>
@@ -798,4 +799,28 @@ TEST_CASE("settle lowers what a replacement released after the advice", "[cache]
   seen.clear();
   policy.settle("f2", replacing, record);
   CHECK(seen.empty());
+}
+
+TEST_CASE("admission logs redact signed URLs but preserve the release key", "[cache][admission]")
+{
+  auto logs = std::make_shared<cucascade::test::recording_sink>();
+  cucascade::test::scoped_sink const capture(logs, cucascade::log::level::warn);
+  std::string const signed_path{"HTtPs://example.com/object?X-Amz-Signature=sentinel"};
+  column_admission policy(config(4000));
+  register_file(policy, signed_path);
+  register_file(policy, "f2");
+  auto const advice = policy.advise(signed_path, 0, 4000, object_size);
+  REQUIRE_FALSE(advice.ranges.empty());
+  CHECK(policy.advise("f2", 4000, 4000, object_size).ranges.empty());
+  REQUIRE_FALSE(policy.advise("f2", 4000, 4000, object_size).ranges.empty());
+  std::string released;
+  policy.settle(signed_path, advice, [&](auto const& key, auto const&, auto) {
+    released = key;
+    throw std::runtime_error("release failed");
+  });
+  CHECK(released == signed_path);
+  auto const messages = logs->messages();
+  REQUIRE(messages.size() == 1);
+  CHECK(messages.front().find("HTtPs://example.com/object") != std::string::npos);
+  CHECK(messages.front().find("sentinel") == std::string::npos);
 }

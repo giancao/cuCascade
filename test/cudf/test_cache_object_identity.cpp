@@ -535,7 +535,7 @@ TEST_CASE("cache identity releases read pins when a read of a retired generation
   slices[0]     = cucascade::io::slice{0, head.size(), head.data()};
   slices[1].rng = cucascade::io::range{head.size(), head.size()};
   auto failed   = first->host_read_ranges_async(slices);
-  CHECK_THROWS_AS(failed.get(), std::invalid_argument);
+  CHECK_THROWS_AS(cucascade::io::sync_wait(std::move(failed)), std::invalid_argument);
   CHECK(server.get_count() == 2);
 
   CHECK(read_all(*first) == version_bytes(1));
@@ -692,7 +692,8 @@ TEST_CASE("cache identity fails a mixed hit and replaced miss without publicatio
   std::array<cucascade::io::slice, 2> ranges{cucascade::io::slice{0, prefix, resident.data()},
                                              cucascade::io::slice{prefix, prefix, missing.data()}};
   for (std::size_t attempt = 1; attempt <= 2; ++attempt) {
-    auto failure = capture_failure([&] { source->host_read_ranges_async(ranges).get(); });
+    auto failure = capture_failure(
+      [&] { std::ignore = cucascade::io::sync_wait(source->host_read_ranges_async(ranges)); });
     require_changed(failure, object_uri, expected);
     CHECK(server.get_count() == 1 + attempt);
     CHECK(cache.claimed_bytes() == footprint);

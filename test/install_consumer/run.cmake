@@ -101,15 +101,36 @@ file(
   GLOB_RECURSE _leaked_files
   RELATIVE "${_prefix}"
   "${_prefix}/*")
-list(FILTER _leaked_files INCLUDE REGEX "(^|/)(concurrentqueue|moodycamel)/")
+list(FILTER _leaked_files INCLUDE REGEX
+     "(^|/)(concurrentqueue|moodycamel|kvikio)(/|$)|libkvikio")
 if(_leaked_files)
-  message(FATAL_ERROR "cmake --install installed fetched dependencies: "
+  message(FATAL_ERROR "cmake --install installed private dependencies: "
                       "${_leaked_files}")
+endif()
+
+# When cuCascade was built against a preinstalled stdexec (Mode A), forward its
+# stdexec_DIR so the isolated io/cudf consumer prefixes can locate the same
+# package (core still runs without stdexec_DIR).
+set(_stdexec_args "")
+if(NOT STDEXEC_DIR)
+  file(STRINGS "${BUILD_DIR}/CMakeCache.txt" _stdexec_origin_line
+       REGEX "^_CUCASCADE_STDEXEC_LOCKED_ORIGIN:[A-Z]+=external:.+$")
+  if(_stdexec_origin_line)
+    string(REGEX REPLACE "^[^=]*=external:" "" STDEXEC_DIR
+                         "${_stdexec_origin_line}")
+  endif()
+endif()
+if(STDEXEC_DIR)
+  list(APPEND _stdexec_args "-Dstdexec_DIR=${STDEXEC_DIR}")
 endif()
 
 foreach(variant IN LISTS VARIANTS)
   set(_binary_dir "${WORK_DIR}/${variant}")
   message(STATUS "Building ${variant} consumer in ${_binary_dir}")
+  set(_variant_stdexec_args "")
+  if(NOT variant STREQUAL "core")
+    set(_variant_stdexec_args ${_stdexec_args})
+  endif()
   # Drop the environment's compiler and linker flags (pixi adds its prefix's
   # include and library dirs), so only the package's usage requirements apply.
   execute_process(
@@ -119,6 +140,7 @@ foreach(variant IN LISTS VARIANTS)
       "${_binary_dir}" -G Ninja -DCMAKE_BUILD_TYPE=Release
       "-DCMAKE_PREFIX_PATH=${_prefix}" -DCUCASCADE_CONSUMER_VARIANT=${variant}
       "-DCUCASCADE_CONSUMER_MOODYCAMEL_INCLUDE_DIR=${MOODYCAMEL_INCLUDE_DIR}"
+      ${_variant_stdexec_args}
     RESULT_VARIABLE _result
     OUTPUT_VARIABLE _output
     ERROR_VARIABLE _output)
@@ -134,4 +156,15 @@ foreach(variant IN LISTS VARIANTS)
   endif()
   execute_process(COMMAND "${CMAKE_COMMAND}" --build "${_binary_dir}"
                           COMMAND_ERROR_IS_FATAL ANY)
+  if(variant STREQUAL "io")
+    execute_process(COMMAND "${_binary_dir}/cucascade_install_consumer"
+                            COMMAND_ERROR_IS_FATAL ANY)
+    if(EXISTS "${_binary_dir}/cucascade_install_consumer_static")
+      execute_process(COMMAND "${_binary_dir}/cucascade_install_consumer_static"
+                              COMMAND_ERROR_IS_FATAL ANY)
+    endif()
+  elseif(variant STREQUAL "cudf")
+    execute_process(COMMAND "${_binary_dir}/cucascade_install_consumer"
+                            COMMAND_ERROR_IS_FATAL ANY)
+  endif()
 endforeach()

@@ -16,10 +16,13 @@
  * limitations under the License.
  */
 
+#include "io/rest/reactor_test_hooks.hpp"
 #include "rest_contract_test_utils.hpp"
 #include "utils/child_test_runner.hpp"
 #include "utils/cuda_test_utils.hpp"
+#include "utils/sender_test_helpers.hpp"
 
+#include <cucascade/error.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/types.hpp>
 
@@ -32,6 +35,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -103,10 +107,10 @@ void check_rest_pool(std::size_t reactors, std::size_t connections, bool multipl
     segments.emplace_back(i * 4096 + 13, 512, buffers.back().data());
   }
   rest_shutdown_guard cleanup{*ioctx, control};
-  auto future = ioctx->host_readv_async_io(*object, segments);
+  auto op = cucascade::test::start_sender(ioctx->host_readv_async_io(*object, segments));
   REQUIRE(control->wait_for_holds(multiple ? 2 : 1, 5s));
   control->release_all();
-  REQUIRE(std::move(future).get(10s) == 8 * 512);
+  REQUIRE(op.wait_get(10s) == 8 * 512);
   REQUIRE(server.wait_for_idle(5s));
   CHECK(server.peak_active_gets() <= reactors * connections);
   if (multiple) {
@@ -152,8 +156,8 @@ TEST_CASE("rest reactor dynamically splits one logical read below the physical G
   std::vector<std::uint8_t> destination(payload.size());
   std::vector<slice> slices{slice{0, destination.size(), destination.data()}};
   rest_shutdown_guard cleanup{*ioctx};
-  auto future = ioctx->host_readv_async_io(*object, slices);
-  REQUIRE(std::move(future).get(10s) == payload.size());
+  REQUIRE(cucascade::test::sync_wait_for(ioctx->host_readv_async_io(*object, slices), 10s) ==
+          payload.size());
   CHECK(server.get_count() > 1);
   auto const requests = server.get_requests();
   REQUIRE(requests.size() > 1);
@@ -191,10 +195,10 @@ TEST_CASE("rest data GET outlives request_timeout_s on a slow but healthy link",
   std::vector<slice> slices{slice{0, destination.size(), destination.data()}};
   rest_shutdown_guard cleanup{*ioctx, control};
   auto const started = std::chrono::steady_clock::now();
-  auto future        = ioctx->host_readv_async_io(*object, slices);
+  auto op            = cucascade::test::start_sender(ioctx->host_readv_async_io(*object, slices));
   REQUIRE(control->wait_for_headers(1, 5s));
   REQUIRE(control->wait_for_body_bytes(128UL << 10, 5s));
-  REQUIRE(std::move(future).get(60s) == payload.size());
+  REQUIRE(op.wait_get(60s) == payload.size());
   CHECK(std::chrono::steady_clock::now() - started > 1s);
   CHECK(server.get_count() == 1);
   require_rest_bytes_equal(destination, payload);
@@ -219,9 +223,9 @@ TEST_CASE("rest data GET on a stalled connection fails under the stall detector"
   std::vector<slice> slices{slice{0, destination.size(), destination.data()}};
   rest_shutdown_guard cleanup{*ioctx, control};
   auto const started = std::chrono::steady_clock::now();
-  auto future        = ioctx->host_readv_async_io(*object, slices);
+  auto op            = cucascade::test::start_sender(ioctx->host_readv_async_io(*object, slices));
   REQUIRE(control->wait_for_holds(1, 5s));
-  CHECK_THROWS(std::move(future).get(60s));
+  CHECK_THROWS(op.wait_get(60s));
   CHECK(std::chrono::steady_clock::now() - started < 15s);
   CHECK(server.get_count() == 2);
   CHECK(control->snapshot().headers == 2);
@@ -496,6 +500,75 @@ TEST_CASE("concurrent footer probes each get an object-local suffix stash", "[re
   CHECK(server.get_count() == futures.size());
 }
 
+TEST_CASE("rest stops a queued footer stash hit before copying or publishing HOST",
+          "[rest][footer][stop]")
+{
+  auto const payload = rest_test_parquet_bytes();
+  loopback_range_server server(payload);
+  auto ioctx = make_rest_contract_ioctx(server);
+  auto object =
+    ioctx->open_io_object("s3://footer-bucket/nation.parquet", open_hint::parquet_footer_probe);
+  auto const& file = dynamic_cast<rest_io_object const&>(*object);
+  auto const gets  = server.get_count();
+  std::array<std::uint8_t, 32> first{};
+  auto const offset = payload.size() - first.size();
+  REQUIRE(file.stash_covers(offset, first.size()));
+  auto const reactors =
+    ioctx->next_reactor(file, 1, cucascade::io::rest::rest_ioctx::io_op_type::host_async);
+  REQUIRE(reactors.size() == 1);
+
+  auto sentinel = first;
+  sentinel.fill(0xcd);
+  auto second = sentinel;
+  auto start  = [&](auto& buffer, auto callback) {
+    std::vector<cucascade::io::prepared_io_slice> slices;
+    slices.emplace_back(cucascade::io::range{offset, buffer.size()},
+                        cucascade::io::host_buffer{buffer.data()});
+    slices.front().on_complete =
+      std::make_shared<cucascade::io::prepared_io_completion>(std::move(callback));
+    return cucascade::test::start_sender(ioctx->mixed_readv_async_io(*object, std::move(slices)));
+  };
+
+  // The first stash hit occupies the only reactor until the second request is queued and stopped.
+  std::atomic<bool> entered{false};
+  std::atomic<bool> release{false};
+  std::atomic<unsigned> callbacks{0};
+  std::atomic<bool> published{false};
+  cucascade::test::started_op<std::size_t> pending;
+  auto blocker = start(first, [&](auto, bool valid) noexcept {
+    entered             = valid;
+    auto const deadline = std::chrono::steady_clock::now() + 10s;
+    while (!release.load() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(1ms);
+    }
+  });
+  struct release_on_exit {
+    std::atomic<bool>& release;
+    ~release_on_exit() { release = true; }
+  } const unblock{release};
+  auto const deadline = std::chrono::steady_clock::now() + 5s;
+  while (!entered.load() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  REQUIRE(entered.load());
+  pending = start(second, [&](auto, bool valid) noexcept {
+    published = valid;
+    ++callbacks;
+  });
+  REQUIRE(reactors.front()->queued_bytes() == second.size());
+  pending.request_stop();
+  CHECK_FALSE(pending.is_done());
+  release = true;
+  REQUIRE(blocker.wait_get(5s) == first.size());
+  REQUIRE(pending.outcome_for(5s).is_stopped());
+  CHECK(callbacks.load() == 1);
+  CHECK_FALSE(published.load());
+  CHECK(second == sentinel);
+  CHECK(reactors.front()->queued_bytes() == 0);
+  CHECK(server.get_count() == gets);
+  require_rest_bytes_equal(first, std::span{payload}.subspan(offset));
+}
+
 TEST_CASE("rest_ioctx fans out host_readv_async_io ranges against the loopback range server",
           "[rest][data]")
 {
@@ -519,7 +592,8 @@ TEST_CASE("rest_ioctx fans out host_readv_async_io ranges against the loopback r
     total += size;
   }
   rest_shutdown_guard cleanup{*ioctx};
-  REQUIRE(std::move(ioctx->host_readv_async_io(*object, segments)).get(5s) == total);
+  REQUIRE(cucascade::test::sync_wait_for(ioctx->host_readv_async_io(*object, segments), 5s) ==
+          total);
   for (std::size_t i = 0; i < ranges.size(); ++i) {
     auto const [offset, size] = ranges[i];
     require_rest_bytes_equal(buffers[i], {medium.data() + offset, size});
@@ -549,8 +623,8 @@ TEST_CASE("rest_ioctx keeps caller host buffers until the device event completes
     cucascade::io::range{0, payload.size()},
     cucascade::io::host_buffer{host.get()},
     cucascade::io::device_buffer{static_cast<std::uint8_t*>(destination.data()), stream});
-  auto future = ioctx->host_device_readv_async_io(*object, std::move(slices));
-  REQUIRE(std::move(future).get(5s) == payload.size());
+  REQUIRE(cucascade::test::sync_wait_for(
+            ioctx->host_device_readv_async_io(*object, std::move(slices)), 5s) == payload.size());
   std::memset(host.get(), 0, payload.size());
   auto got = rest_device_bytes(destination.data(), payload.size(), stream.value());
   require_rest_bytes_equal(got, payload);
@@ -617,7 +691,8 @@ TEST_CASE("rest_ioctx teardown resolves an in-flight async read without hanging"
   auto context           = make_rest_contract_ioctx(*server, config);
   auto object = context->open_io_object("s3://lifecycle-bucket/object.bin", payload.size());
   response_release_guard initial_release{control};
-  auto future = context->host_read_async(*object, 0, buffer->size(), buffer->data());
+  auto op = cucascade::test::start_sender(
+    context->host_read_async(*object, 0, buffer->size(), buffer->data()));
   REQUIRE(control->wait_for_holds(1, 5s));
   std::promise<void> completed;
   auto teardown = completed.get_future();
@@ -633,12 +708,11 @@ TEST_CASE("rest_ioctx teardown resolves an in-flight async read without hanging"
   response_release_guard release_before_join{control};
   REQUIRE(teardown.wait_for(10s) == std::future_status::ready);
   worker.join();
-  REQUIRE(future.valid());
-  REQUIRE(std::move(future).wait(5s));
+  REQUIRE(op.wait_for(5s));
   std::optional<std::size_t> bytes;
   std::string error;
   try {
-    bytes = std::move(future).get();
+    bytes = op.wait_get(5s);
   } catch (std::exception const& e) {
     error = e.what();
   }
@@ -648,5 +722,211 @@ TEST_CASE("rest_ioctx teardown resolves an in-flight async read without hanging"
   } else {
     INFO("teardown completed in-flight request with exception: " << error);
     SUCCEED("future resolved with an exception during teardown");
+  }
+}
+
+TEST_CASE(
+  "rest_ioctx preserves copy quiescence and fatal status on event/record/sync failures (CE-3)",
+  "[rest][data][gpu]")
+{
+  if (cuda_device_count() == 0) { SKIP("requires a CUDA device"); }
+  if (run_in_child("CUCASCADE_REST_COPY_DRAIN_CHILD", 60s)) { return; }
+  namespace rest_testing = cucascade::io::rest::testing;
+  std::atomic<int> device_error{cudaSuccess};
+  std::atomic<unsigned> polls{0};
+  std::atomic<unsigned> syncs{0};
+  rest_testing::reactor_events events;
+  events.copy_device_error = [&](bool synchronize) noexcept {
+    auto const status = device_error.load();
+    ++(synchronize ? syncs : polls);
+    return status;
+  };
+  rest_testing::set_reactor_events(&events);
+  struct reset_hooks {
+    ~reset_hooks()
+    {
+      rest_testing::set_reactor_events(nullptr);
+      rest_testing::set_copy_event_record_failure_for_testing(false);
+      rest_testing::fail_copy_queries_for_testing(0, 0, 0);
+    }
+  } const restore;
+
+  auto payload = rest_test_payload(256 * 1024);
+  loopback_range_server server(payload);
+  auto config            = rest_contract_config();
+  config.max_connections = 1;
+  auto ioctx             = make_rest_contract_ioctx(server, config);
+  auto object            = ioctx->open_io_object("s3://copy-quiescence/object.bin", payload.size());
+  rest_shutdown_guard cleanup{*ioctx};
+
+  void* raw_host = nullptr;
+  REQUIRE(cudaMallocHost(&raw_host, payload.size()) == cudaSuccess);
+  std::unique_ptr<std::uint8_t, cuda_host_deleter> host{static_cast<std::uint8_t*>(raw_host)};
+  rmm::cuda_stream stream;
+  rmm::device_buffer destination(payload.size(), stream);
+
+  auto make_slice = [&] {
+    std::vector<cucascade::io::prepared_io_slice> slices;
+    slices.emplace_back(
+      cucascade::io::range{0, payload.size()},
+      cucascade::io::host_buffer{host.get()},
+      cucascade::io::device_buffer{static_cast<std::uint8_t*>(destination.data()), stream});
+    return slices;
+  };
+
+  auto const wait_for_checks = [](auto const& op, auto const& count, unsigned target) {
+    auto const deadline = std::chrono::steady_clock::now() + 5s;
+    while (count.load() < target && !op.is_done() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(1ms);
+    }
+    return count.load() >= target;
+  };
+
+  SECTION("event query error + ECCUncorrectable defers settlement until stream proves completion")
+  {
+    rest_testing::fail_copy_queries_for_testing(cudaErrorInvalidValue, cudaErrorECCUncorrectable);
+    auto op =
+      cucascade::test::start_sender(ioctx->host_device_readv_async_io(*object, make_slice()));
+    bool const observed = wait_for_checks(op, polls, 2);
+    CHECK_FALSE(op.is_done());
+
+    rest_testing::fail_copy_queries_for_testing(0, 0, 0);
+    CHECK(observed);
+    try {
+      std::ignore = op.wait_get(10s);
+      FAIL("expected cuda_status_error(cudaErrorECCUncorrectable)");
+    } catch (cucascade::cuda_status_error const& err) {
+      CHECK(err.error_code() == cudaErrorECCUncorrectable);
+    }
+
+    // Slot was not leaked: a follow-up device read succeeds cleanly.
+    CHECK(cucascade::test::sync_wait_for(ioctx->host_device_readv_async_io(*object, make_slice()),
+                                         10s) == payload.size());
+  }
+
+  SECTION("post-submit event record failure holds completion until gated stream drains")
+  {
+    stream_gate gate{stream.value()};
+    gate.arm();
+    REQUIRE(gate.wait_entered(5s));
+    rest_testing::set_copy_event_record_failure_for_testing(true);
+
+    auto op =
+      cucascade::test::start_sender(ioctx->host_device_readv_async_io(*object, make_slice()));
+    bool const observed = wait_for_checks(op, polls, 2);
+    CHECK_FALSE(op.is_done());
+
+    gate.release();
+    rest_testing::set_copy_event_record_failure_for_testing(false);
+    CHECK(observed);
+    CHECK_THROWS_AS(op.wait_get(10s), cucascade::cuda_status_error);
+  }
+
+  SECTION("shutdown returns while later work on the same stream is gated")
+  {
+    bool const transient = GENERATE(false, true);
+    CAPTURE(transient);
+    if (transient) { rest_testing::fail_copy_queries_for_testing(cudaErrorInvalidValue); }
+    cucascade::test::started_op<std::size_t> op;
+    stream_gate tail{stream.value()};
+    stream_gate gate{stream.value()};
+    gate.arm();
+    REQUIRE(gate.wait_entered(5s));
+    op = cucascade::test::start_sender(ioctx->host_device_readv_async_io(*object, make_slice()));
+    auto const deadline = std::chrono::steady_clock::now() + 5s;
+    while (ioctx->stats().h2d_copies == 0 && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(1ms);
+    }
+    REQUIRE(ioctx->stats().h2d_copies == 1);
+    if (transient) {
+      REQUIRE(wait_for_checks(op, polls, 1));
+      rest_testing::fail_copy_queries_for_testing(0);
+    }
+    tail.arm();
+    tail.release_after(5s);  // Watchdog if shutdown tries to synchronize the entire stream.
+    gate.release_after(200ms);
+    ioctx->shutdown();
+    CHECK(op.is_done());
+    CHECK(syncs.load() == 0);
+    CHECK(tail.wait_entered(2s));
+    CHECK(cudaStreamQuery(stream.value()) == cudaErrorNotReady);
+    tail.release();
+    if (transient) {
+      try {
+        std::ignore = op.wait_get(5s);
+        FAIL("expected the original event error");
+      } catch (cucascade::cuda_status_error const& err) {
+        CHECK(err.error_code() == cudaErrorInvalidValue);
+      }
+    } else {
+      CHECK(op.wait_get(5s) == payload.size());
+    }
+  }
+
+  SECTION("stop and shutdown cannot publish HOST on device selection or stream sync failure")
+  {
+    bool const selection_failure = GENERATE(false, true);
+    CAPTURE(selection_failure);
+    stream_gate gate{stream.value()};
+    gate.arm();
+    REQUIRE(gate.wait_entered(5s));
+    rest_testing::set_copy_event_record_failure_for_testing(true);
+    if (selection_failure) {
+      // No event to fall back to. A terminal status selecting the device still says
+      // nothing about the gated DMA, during either normal polling or shutdown.
+      device_error = cudaErrorIllegalAddress;
+    } else {
+      rest_testing::fail_copy_queries_for_testing(
+        cudaErrorInvalidValue, cudaErrorInvalidValue, cudaErrorECCUncorrectable);
+    }
+
+    std::atomic<unsigned> callbacks{0};
+    std::atomic<bool> host_valid{false};
+    auto slices = make_slice();
+    slices.front().on_complete =
+      std::make_shared<cucascade::io::prepared_io_completion>([&](auto, bool valid) noexcept {
+        host_valid = valid;
+        ++callbacks;
+      });
+    cucascade::test::started_op<std::size_t> op;
+    std::jthread stopper;
+    struct release_before_join {
+      stream_gate& gate;
+      std::atomic<int>& device_error;
+      ~release_before_join()
+      {
+        device_error = cudaSuccess;
+        rest_testing::fail_copy_queries_for_testing(0);
+        gate.release();
+      }
+    } const unblock{gate, device_error};
+    op =
+      cucascade::test::start_sender(ioctx->host_device_readv_async_io(*object, std::move(slices)));
+    REQUIRE(wait_for_checks(op, polls, 2));
+    op.request_stop();
+    stopper = std::jthread([&] { ioctx->shutdown(); });
+    REQUIRE(wait_for_checks(op, syncs, 1));
+    REQUIRE(wait_for_checks(op, polls, polls.load() + 2));
+    CHECK_FALSE(op.is_done());
+    CHECK(callbacks.load() == 0);
+
+    device_error = cudaSuccess;
+    rest_testing::fail_copy_queries_for_testing(0);
+    REQUIRE(wait_for_checks(op, polls, polls.load() + 2));
+    CHECK_FALSE(op.is_done());
+    CHECK(callbacks.load() == 0);
+    gate.release();
+    stopper.join();
+    try {
+      std::ignore = op.wait_get(10s);
+      FAIL("expected CUDA failure after draining the gated copy");
+    } catch (cucascade::cuda_status_error const& err) {
+      CHECK(err.error_code() ==
+            (selection_failure ? cudaErrorIllegalAddress : cudaErrorECCUncorrectable));
+    }
+    CHECK(callbacks.load() == 1);
+    CHECK(host_valid.load());
+    require_rest_bytes_equal(rest_device_bytes(destination.data(), payload.size(), stream.value()),
+                             payload);
   }
 }

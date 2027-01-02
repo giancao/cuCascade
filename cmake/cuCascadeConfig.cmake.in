@@ -43,6 +43,19 @@ if(cuCascade_io_FOUND AND ("io" IN_LIST cuCascade_FIND_COMPONENTS
   find_dependency(PkgConfig REQUIRED)
   pkg_check_modules(LIBURING REQUIRED IMPORTED_TARGET liburing)
   find_dependency(OpenSSL REQUIRED)
+  if(@CUCASCADE_STDEXEC_EXTERNAL@)
+    find_dependency(stdexec 0.11.0 EXACT CONFIG)
+    if(NOT TARGET STDEXEC::stdexec)
+      set(cuCascade_FOUND FALSE)
+      set(cuCascade_NOT_FOUND_MESSAGE
+          "cuCascade[io]: stdexec 0.11.0 package did not define target STDEXEC::stdexec")
+      return()
+    endif()
+  endif()
+  if(@CUCASCADE_BUILD_STATIC_LIBS@ AND @CUCASCADE_ENABLE_KVIKIO@
+     AND NOT TARGET rapids_logger::rapids_logger)
+    find_dependency(rapids_logger REQUIRED CONFIG)
+  endif()
 
   # Best-effort check that the moodycamel headers the installed io headers
   # include are reachable. They are not shipped (the consumer provides the same

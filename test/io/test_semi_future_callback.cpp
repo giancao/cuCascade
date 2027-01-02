@@ -133,3 +133,77 @@ TEST_CASE("install_callback moves a prepared one-shot terminal in without alloca
     CHECK(seen == 3);
   }
 }
+
+TEST_CASE("promise handles leaf OOM and broken_promise under sustained OOM (CE-1)",
+          "[exec][semi_future]")
+{
+  SECTION("get_semi_future rolls back _retrieved if leaf_state allocation fails")
+  {
+    promise<std::size_t> p;
+    {
+      scoped_allocation_counter counter;
+      counter.fail_from(1);
+      CHECK_THROWS_AS(std::ignore = p.get_semi_future(), std::bad_alloc);
+      CHECK(counter.failed() >= 1);
+    }
+    auto future = p.get_semi_future();
+    p.set_value(std::size_t{99});
+    CHECK(std::move(future).get() == 99);
+  }
+
+  SECTION("broken_promise delivers a non-null exception under sustained OOM (push and pull modes)")
+  {
+    for (bool const push_mode : {false, true}) {
+      auto sink = std::make_shared<observed>();
+      std::optional<cucascade::exec::semi_future<std::size_t>> held_future;
+      std::size_t oom_hits = 0;
+      {
+        promise<std::size_t> p;
+        auto future = p.get_semi_future();
+        if (push_mode) {
+          std::move(future).install_callback(make_terminal(sink));
+        } else {
+          held_future.emplace(std::move(future));
+        }
+        scoped_allocation_counter counter;
+        counter.fail_from(1);
+        // Destroy p while sustained OOM is active; must not abort.
+        {
+          promise<std::size_t> doomed = std::move(p);
+          (void)doomed;
+        }
+        oom_hits = counter.failed();
+      }
+      CHECK(oom_hits >= 1);
+      if (push_mode) {
+        CHECK(sink->fired == 1);
+        CHECK(sink->failed);
+      } else {
+        REQUIRE(held_future.has_value());
+        bool threw = false;
+        try {
+          std::ignore = std::move(*held_future).get();
+        } catch (std::exception const&) {
+          threw = true;
+        }
+        CHECK(threw);
+      }
+    }
+  }
+
+  SECTION("destroying a promise whose future was never retrieved does not allocate")
+  {
+    std::size_t attempts = 0;
+    {
+      promise<std::size_t> p;
+      scoped_allocation_counter counter;
+      counter.fail_from(1);
+      {
+        promise<std::size_t> doomed = std::move(p);
+        (void)doomed;
+      }
+      attempts = counter.attempts();
+    }
+    CHECK(attempts == 0);
+  }
+}

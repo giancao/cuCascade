@@ -17,8 +17,11 @@
  */
 
 #include "io/cache/controlled_reactor.hpp"
+#include "utils/allocation_counter.hpp"
+#include "utils/child_test_runner.hpp"
 
 #include <cucascade/cudf/datasource.hpp>
+#include <cucascade/io/details/std_future.hpp>
 #include <cucascade/io/io_errors.hpp>
 
 #include <rmm/cuda_stream.hpp>
@@ -190,4 +193,78 @@ TEST_CASE("dropping a host read that owns its buffer waits for the read",
 
   reads.first.complete(0x5a);
   CHECK(dropper.wait_for(2s) == std::future_status::ready);
+}
+
+TEST_CASE(
+  "bridge_sender_to_std OOM throws synchronously with zero start and drop-join survives "
+  "datasource release (CE-6)",
+  "[datasource][gpu_execution]")
+{
+  if (run_in_child("CUCASCADE_DATASOURCE_BRIDGE_CHILD", 30s)) { return; }
+  held_reads reads;
+
+  SECTION("shared bridge state and deferred wrapper OOM leave the sender unstarted")
+  {
+    using state = cucascade::io::detail::std_bridge_state;
+    std::vector<std::uint8_t> dst(read_size, 0xaa);
+    auto sender =
+      reads.context->host_read_async(reads.source->get_io_object(), 0, read_size, dst.data());
+    std::size_t state_bytes{};
+    // The first allocation is make_shared<state>. On the second pass let it succeed
+    // and fail std::async instead, checking the state allocation against the first pass.
+    for (std::size_t attempt : {1U, 2U}) {
+      bool threw_bad_alloc = false;
+      scoped_allocation_counter alloc;
+      alloc.fail_from(attempt);
+      try {
+        std::ignore = cucascade::io::bridge_sender_to_std(std::move(sender));
+      } catch (std::bad_alloc const&) {
+        threw_bad_alloc = true;
+      }
+      alloc.fail_from(0);
+      auto const size      = alloc.last_succeeded_size();
+      auto const addr      = alloc.last_succeeded_addr();
+      auto const alignment = alloc.last_succeeded_align();
+      REQUIRE(threw_bad_alloc);
+      CHECK(alloc.accounting_ok());
+      CHECK(alloc.failed() == 1);
+      CHECK(alloc.last_failed_seq() == attempt);
+      if (attempt == 1) {
+        state_bytes = alloc.last_failed_size();
+        CHECK(state_bytes >= sizeof(state));
+        CHECK(alloc.aligned_failed() == 1);
+        CHECK(alloc.last_failed_align() == alignof(state));
+      } else {
+        CHECK(size == state_bytes);
+        CHECK(alignment == alignof(state));
+        CHECK(addr != 0);
+        CHECK(addr % alignof(state) == 0);
+      }
+      CHECK(reads.context->backend().pending_count() == 0);
+    }
+    // Neither failure connected or consumed the sender. Start that same read exactly once.
+    auto read = cucascade::io::bridge_sender_to_std(std::move(sender));
+    reads.hold(reads.first);
+    cancel_on_exit const cancel{reads};
+    CHECK(read.wait_for(0s) == std::future_status::deferred);
+    CHECK(reads.context->backend().pending_count() == 0);
+    reads.first.complete(0x7c);
+    read.wait();
+    CHECK(read.get() == read_size);
+    CHECK(dst.front() == 0x7c);
+  }
+
+  SECTION("dropping future after destroying datasource still joins cleanly")
+  {
+    auto read = reads.source->host_read_async(0, read_size);
+    reads.hold(reads.first);
+    reads.source.reset();
+
+    auto dropper = started([read = std::move(read)]() mutable { read = {}; });
+    cancel_on_exit const cancel{reads};
+    CHECK(dropper.wait_for(100ms) == std::future_status::timeout);
+
+    reads.first.complete(0x7c);
+    CHECK(dropper.wait_for(2s) == std::future_status::ready);
+  }
 }

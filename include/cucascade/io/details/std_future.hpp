@@ -18,12 +18,15 @@
 
 #pragma once
 
-#include <cucascade/exec/semi_future.hpp>
-#include <cucascade/exec/try.hpp>
+#include <cucascade/io/io_sender.hpp>
 
 #include <cstddef>
+#include <exception>
 #include <future>
 #include <memory>
+#include <optional>
+#include <stdexcept>
+#include <system_error>
 #include <utility>
 
 namespace cucascade::io {
@@ -53,30 +56,106 @@ class joining_future {
   std::future<T> _read;
 };
 
-/**
- * @brief Bridge a semi_future into a std::future that joins the read when dropped.
- *
- * Promise, std::future, and the exact type-erased terminal are all built before @p producer may
- * publish IO, so callback installation is a move-only, non-allocating handoff.
- *
- * @param producer Callable that starts the IO and returns its @c exec::semi_future<std::size_t>.
- */
-template <typename Producer>
-std::future<std::size_t> bridge_semi_to_std(Producer&& producer)
-{
-  auto p              = std::make_shared<std::promise<std::size_t>>();
-  auto fut            = p->get_future();
-  using terminal_type = exec::invocable<void(exec::try_t<std::size_t>&&) &&>;
-  terminal_type terminal{[p = std::move(p)](exec::try_t<std::size_t>&& t) mutable {
-    if (t.has_exception()) {
-      p->set_exception(std::move(t).exception());
-    } else {
-      p->set_value(std::move(t).value());
+namespace detail {
+
+struct std_bridge_state {
+  struct receiver {
+    using receiver_concept = stdexec::receiver_t;
+
+    std_bridge_state* state;
+
+    [[nodiscard]] stdexec::env<> get_env() const noexcept { return {}; }
+
+    void set_value(std::size_t bytes) && noexcept
+    {
+      state->value = bytes;
+      state->loop.finish();
     }
-  }};
-  auto sf = std::forward<Producer>(producer)();
-  std::move(sf).install_callback(std::move(terminal));
-  return std::async(std::launch::deferred, joining_future<std::size_t>{std::move(fut)});
+
+    void set_error(std::exception_ptr err) && noexcept
+    {
+      state->error = err ? std::move(err) : io::detail::fallback_bad_alloc_ptr();
+      state->loop.finish();
+    }
+
+    void set_stopped() && noexcept
+    {
+      state->stopped = true;
+      state->loop.finish();
+    }
+  };
+
+  using op_t = decltype(stdexec::connect(std::declval<bytes_sender>(), std::declval<receiver>()));
+
+  stdexec::run_loop loop{};
+  std::size_t value{0};
+  std::exception_ptr error{};
+  bool stopped{false};
+  bool joined{false};
+  // Declared last so it is destroyed before `loop` and the result slots; also reset immediately in
+  // join() so backend resources do not outlive the blocking join.
+  std::optional<op_t> op{};
+
+  void join() noexcept
+  {
+    if (joined || !op.has_value()) { return; }
+    loop.run();
+    joined = true;
+    op.reset();
+  }
+};
+
+class joining_bridge {
+ public:
+  explicit joining_bridge(std::shared_ptr<std_bridge_state> state) noexcept
+    : _state(std::move(state))
+  {
+  }
+
+  joining_bridge(joining_bridge&& other) noexcept : _state(std::move(other._state)) {}
+  joining_bridge& operator=(joining_bridge&&)      = delete;
+  joining_bridge(joining_bridge const&)            = delete;
+  joining_bridge& operator=(joining_bridge const&) = delete;
+
+  ~joining_bridge() noexcept
+  {
+    if (_state) { _state->join(); }
+  }
+
+  std::size_t operator()()
+  {
+    if (!_state) { throw std::logic_error("cucascade::io: joining_bridge invoked without state"); }
+    _state->join();
+    if (_state->error) { std::rethrow_exception(_state->error); }
+    if (_state->stopped) {
+      throw std::system_error(std::make_error_code(std::errc::operation_canceled),
+                              "cucascade::io: operation canceled");
+    }
+    return _state->value;
+  }
+
+ private:
+  std::shared_ptr<std_bridge_state> _state;
+};
+
+}  // namespace detail
+
+/**
+ * @brief Bridge a lazy bytes_sender into a std::future that starts the I/O immediately and joins
+ * on get(), wait(), or destruction (libcudf / advising_reader compatibility boundary).
+ *
+ * The shared state and deferred std::future wrapper are allocated before connecting and starting
+ * @p sender so an allocation failure throws synchronously with zero submitted I/O.
+ */
+[[nodiscard]] inline std::future<std::size_t> bridge_sender_to_std(bytes_sender&& sender)
+{
+  auto state = std::make_shared<detail::std_bridge_state>();
+  auto fut   = std::async(std::launch::deferred, detail::joining_bridge{state});
+  state->op.emplace(detail::in_place_from([&]() noexcept {
+    return stdexec::connect(std::move(sender), detail::std_bridge_state::receiver{state.get()});
+  }));
+  stdexec::start(*state->op);
+  return fut;
 }
 
 }  // namespace cucascade::io

@@ -40,6 +40,10 @@
 #include <string_view>
 #include <vector>
 
+namespace cucascade::io {
+enum class io_provider_type : std::uint8_t;
+}
+
 namespace cucascade::io::rest {
 
 // ---------------------------------------------------------------------------
@@ -84,6 +88,9 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
   /// one-reactor pool instead, as the former hard-coded fan-out was).
   rest_ioctx(std::size_t n_reactors, std::shared_ptr<rest_reactor::reactor_context> ctx);
 
+  /// A requested CPU binding failure stops the whole pool and propagates to the caller.
+  void start() override;
+
   /// Counters of the whole pool: the reactors' @c transport_stats summed (extremes for the MSS
   /// and in-flight peaks).  A snapshot; safe while the pool runs.
   [[nodiscard]] transport_stats stats() const noexcept;
@@ -102,7 +109,7 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
                           std::string_view prefix,
                           std::size_t page_size,
                           std::function<bool(s3::list_objects_v2_page const&)> const& sink,
-                          std::optional<std::size_t> max_scanned = std::nullopt);
+                          std::optional<std::size_t> max_scanned = std::nullopt) override;
 
   /// Whole-listing convenience over @c list_objects_paged: every object under
   /// @p prefix, in document order, with sizes.  Throws (never truncates) when
@@ -112,13 +119,13 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
     std::string_view bucket,
     std::string_view prefix,
     std::size_t page_size               = 1000,
-    std::optional<std::size_t> max_keys = std::nullopt);
+    std::optional<std::size_t> max_keys = std::nullopt) override;
 
   /// The configured matched cap (@c config.list_max_matches) — exposed so a
   /// glob layer one level up can bound its match set without a reactor handle.
   /// Falls back to the built-in default when the pool is empty (never in
   /// practice).
-  [[nodiscard]] std::size_t list_max_matches() const;
+  [[nodiscard]] std::size_t list_max_matches() const override;
 
   /// Resolve many objects' footers concurrently.  Per-entry semantics are
   /// IDENTICAL to @c open_io_object(path, parquet_footer_probe): one verified
@@ -152,13 +159,13 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
   /// exit path.  This ioctx must outlive the call.
   void resolve_footer_objects(std::span<std::string const> paths,
                               std::function<void(footer_resolve_result)> const& on_result,
-                              std::stop_token stop = {});
+                              std::stop_token stop = {}) override;
 
   /// Live / high-water bytes reserved from the footer-resolve stash budget.
   /// Both are 0 when the batched footer API is disabled or has never run on
   /// this ioctx.  Safe to call while the pool is running.
-  [[nodiscard]] std::size_t footer_stash_reserved_bytes() const noexcept;
-  [[nodiscard]] std::size_t footer_stash_reserved_peak_bytes() const noexcept;
+  [[nodiscard]] std::size_t footer_stash_reserved_bytes() const noexcept override;
+  [[nodiscard]] std::size_t footer_stash_reserved_peak_bytes() const noexcept override;
 
   /// Open every reactor's connection pool against @p bucket_url's bucket, so the
   /// query's first reads find pooled connections instead of paying TCP+TLS on
@@ -188,13 +195,12 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
                             std::size_t size,
                             std::uint8_t const* src) override;
 
-  exec::semi_future<std::size_t> mixed_writev_async_io(
-    io_object const& obj, std::vector<prepared_io_slice>&& slices) noexcept override;
+  bytes_sender mixed_writev_async_io(io_object const& obj,
+                                     std::vector<prepared_io_slice>&& slices) noexcept override;
 
   void flush_io(io_object const& obj) override;
 
-  exec::semi_future<void> flush_async_io(io_object const& obj,
-                                         io_priority priority) noexcept override;
+  done_sender flush_async_io(io_object const& obj, io_priority priority) noexcept override;
 
  protected:
   /// This pool's placement (plan and NIC), computed at construction and shared with its
@@ -276,7 +282,8 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
 /**
  * @brief The CPUs a REST pool built now from the calling thread would pin its reactors to.
  *
- * Runs the planning a @ref rest_ioctx constructor runs (the egress NIC from
+ * An explicit @c cfg.cpus mask takes precedence and must overlap the caller's affinity.
+ * Otherwise runs the planning a @ref rest_ioctx constructor runs (the egress NIC from
  * @c cfg.interface, its queue-IRQ steering, @c cfg.pin_to_irq_cpus, @p n_reactors with 0 =
  * sized from the NIC) without starting anything.  Sorted and unique; empty when the pool would
  * run unpinned.  An embedder that sizes its own thread pools before the REST pool exists uses
@@ -285,5 +292,11 @@ class rest_ioctx : public templated_ioctx<rest_reactor> {
  * it, exactly as for the pool.
  */
 [[nodiscard]] std::vector<int> planned_reactor_cpus(std::size_t n_reactors, config const& cfg);
+
+/// Preview the selected provider under the same affinity as startup. A disabled KvikIO
+/// provider throws std::invalid_argument.
+[[nodiscard]] std::vector<int> planned_reactor_cpus(io_provider_type provider,
+                                                    std::size_t n_reactors,
+                                                    config const& cfg);
 
 }  // namespace cucascade::io::rest

@@ -17,6 +17,8 @@
 
 // CMake compiles this caller with CUDA_API_PER_THREAD_DEFAULT_STREAM. Null
 // runtime calls below use this thread's PTDS; the I/O API defines null as legacy.
+#include "utils/sender_test_helpers.hpp"
+
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/uring/uring_ioctx.hpp>
 #include <cucascade/io/uring/uring_reactor.hpp>
@@ -157,14 +159,16 @@ TEST_CASE("a PTDS caller's null-stream I/O orders after its producer", "[io][gpu
   REQUIRE(cudaMemsetAsync(buffer.data, 0xAB, bytes, nullptr) == cudaSuccess);
   auto const stream = ::cuda::stream_ref{cudaStream_t{nullptr}};
   if (write) {
-    CHECK(context.device_write_async(*object, 0, bytes, buffer.data, stream).get(30s) == bytes);
+    CHECK(cucascade::test::sync_wait_for(
+            context.device_write_async(*object, 0, bytes, buffer.data, stream), 30s) == bytes);
     std::vector<std::uint8_t> contents(bytes);
     std::ifstream in(file.path, std::ios::binary);
     in.read(reinterpret_cast<char*>(contents.data()), contents.size());
     REQUIRE(in);
     CHECK(std::ranges::all_of(contents, [](auto byte) { return byte == 0xAB; }));
   } else {
-    CHECK(context.device_read_async_io(*object, 0, bytes, buffer.data, stream).get(30s) == bytes);
+    CHECK(cucascade::test::sync_wait_for(
+            context.device_read_async_io(*object, 0, bytes, buffer.data, stream), 30s) == bytes);
     // The future promises completion without a later producer overwriting it.
     std::vector<std::uint8_t> before(bytes), after(bytes);
     REQUIRE(cudaMemcpy(before.data(), buffer.data, bytes, cudaMemcpyDeviceToHost) == cudaSuccess);

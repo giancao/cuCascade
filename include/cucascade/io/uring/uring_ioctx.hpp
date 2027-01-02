@@ -22,8 +22,10 @@
 #include <cucascade/io/uring/uring_reactor.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace cucascade::io::uring {

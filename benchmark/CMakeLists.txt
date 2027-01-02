@@ -156,4 +156,8 @@ if(CUCASCADE_BUILD_S3_BENCHMARK)
     cucascade_s3_parquet_io_benchmark
     PRIVATE cucascade_cudf cucascade_io ${AWSSDK_LINK_LIBRARIES}
             CUDA::cudart_static)
+  if(CUCASCADE_ENABLE_KVIKIO)
+    target_compile_definitions(cucascade_s3_parquet_io_benchmark
+                               PRIVATE CUCASCADE_ENABLE_KVIKIO)
+  endif()
 endif()

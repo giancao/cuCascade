@@ -28,8 +28,8 @@
 
 #include "io/tls/ktls.hpp"
 #include "rest_contract_test_utils.hpp"
+#include "utils/sender_test_helpers.hpp"
 
-#include <cucascade/exec/semi_future.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/rest/rest_ioctx.hpp>
 #include <cucascade/io/tls/config.hpp>
@@ -113,7 +113,7 @@ std::vector<std::uint8_t> read_range(probed_ioctx& ioctx,
 {
   std::vector<std::uint8_t> out(size);
   std::vector<slice> slices{slice{offset, size, out.data()}};
-  REQUIRE(std::move(ioctx.host_readv_async_io(object, slices)).get(30s) == size);
+  REQUIRE(cucascade::test::sync_wait_for(ioctx.host_readv_async_io(object, slices), 30s) == size);
   return out;
 }
 
@@ -386,14 +386,14 @@ TEST_CASE("rest_ioctx loopback HTTPS GET throughput (user-space TLS, 1 GiB)",
   ioctx->warmup("s3://bench-bucket");
   std::this_thread::sleep_for(500ms);
   auto const started = std::chrono::steady_clock::now();
-  std::vector<cucascade::exec::semi_future<std::size_t>> futures;
-  futures.reserve(reads);
+  std::vector<cucascade::test::started_sender<std::size_t>> ops;
+  ops.reserve(reads);
   for (std::size_t i = 0; i < reads; ++i) {
-    futures.push_back(
-      ioctx->host_read_async_io(*object, 0, object_bytes, out.data() + i * object_bytes));
+    ops.push_back(cucascade::test::start_sender(
+      ioctx->host_read_async_io(*object, 0, object_bytes, out.data() + i * object_bytes)));
   }
-  for (auto& f : futures) {
-    REQUIRE(std::move(f).get(120s) == object_bytes);
+  for (auto& op : ops) {
+    REQUIRE(op.wait_get(120s) == object_bytes);
   }
   auto const seconds =
     std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();

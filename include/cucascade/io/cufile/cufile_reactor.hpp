@@ -287,6 +287,10 @@ class cufile_reactor {
   void complete_copies();
   /// Give @p job's slot back and settle its segment: its copies are done.
   void finish_copy(copy_job& job) noexcept;
+  /// Give @p job's slot, stream and event back after its copies drained cleanly, but fail
+  /// its segment with a non-terminal fatal @p status observed on the stream (do not count as
+  /// success).
+  void fail_drained_copy(copy_job& job, cudaError_t status) noexcept;
   /// Fail @p job's segment with @p status once the GPU's context is out of service (its copies
   /// cannot run any more), keeping its slot, stream and event out of service for good.
   void retire_copy(copy_job& job, cudaError_t status) noexcept;

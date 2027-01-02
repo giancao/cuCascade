@@ -18,12 +18,29 @@
 
 #pragma once
 
+#include <strings.h>
+
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
 namespace cucascade::io {
+
+namespace detail {
+
+// A direct URL may carry a signature. '?' and '#' are literal in S3 and filesystem keys.
+[[nodiscard]] inline std::string_view diagnostic_path(std::string_view path) noexcept
+{
+  if ((path.size() >= 7 && ::strncasecmp(path.data(), "http://", 7) == 0) ||
+      (path.size() >= 8 && ::strncasecmp(path.data(), "https://", 8) == 0)) {
+    return path.substr(0, path.find_first_of("?#"));
+  }
+  return path;
+}
+
+}  // namespace detail
 
 /**
  * @brief Raised by @c s3_request_authorizer implementations when credential
@@ -85,7 +102,7 @@ class object_changed_error : public std::runtime_error {
  private:
   static std::string describe(std::string const& path, std::string const& observed)
   {
-    return "object " + path + " changed since it was opened" +
+    return "object " + std::string{detail::diagnostic_path(path)} + " changed since it was opened" +
            (observed.empty() ? " (no matching validator in the response)"
                              : " (response validator differs)");
   }

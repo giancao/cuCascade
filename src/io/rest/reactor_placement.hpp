@@ -62,7 +62,7 @@ namespace cucascade::io::rest {
 struct rest_pool_plan {
   /// Reactors the ioctx should start (always >= 1).
   std::size_t n_reactors{0};
-  /// Empty = unpinned; otherwise exactly one CPU per reactor (index-aligned).
+  /// Empty when unpinned. Otherwise a shared mask or one IRQ CPU per reactor.
   std::vector<int> pin_cpus;
   /// True when @ref n_reactors was derived from the NIC's IRQ steering.
   bool from_irqs{false};
@@ -70,6 +70,7 @@ struct rest_pool_plan {
   bool configured{false};
   /// One-line human explanation of the decision, for the startup log.
   std::string reason;
+  bool shared_mask{false};  ///< every worker uses the entire mask
 };
 
 /// The reactor count used when the NIC gives nothing to size from (the
@@ -136,7 +137,7 @@ struct reactor_priority {
 
 /// What @ref place_current_reactor_thread did.
 struct reactor_placement {
-  int cpu{-1};  ///< the pinned CPU, -1 when unpinned
+  int cpu{-1};  ///< the single pinned CPU, -1 for a mask or no pin
   bool pinned{false};
   /// io-wq affinity for the pinned reactor's ring: the thread's inherited affinity minus every
   /// pinned (IRQ) CPU of the pool.  io-wq workers inherit the submitting thread's mask, so
@@ -147,8 +148,8 @@ struct reactor_placement {
 };
 
 /**
- * @brief Apply @p plan to the calling thread as reactor @p reactor_index: pin it
- *        to @c plan.pin_cpus[reactor_index] and, when pinned and
+ * @brief Apply the shared mask or the indexed IRQ pin to the calling thread
+ *        as reactor @p reactor_index and, when pinned and
  *        @p raise_priority is set, raise its priority (@ref raise_reactor_priority).
  *
  * An unpinned plan (or a failed pin) leaves the thread as is, and so does a

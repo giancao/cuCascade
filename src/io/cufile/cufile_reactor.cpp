@@ -16,8 +16,9 @@
  * limitations under the License.
  */
 
+#include "io/detail/io_event.hpp"
+
 #include <cucascade/cuda/device_copy_batch.hpp>
-#include <cucascade/cuda/event.hpp>
 #include <cucascade/error.hpp>
 #include <cucascade/exec/thread_util.hpp>
 #include <cucascade/io/cufile/cufile_api.hpp>
@@ -56,6 +57,8 @@
 #include <utility>
 
 namespace cucascade::io::cufile {
+
+using io::detail::check_cuda_status;
 
 /// The slots of an arena: how many read and write slots, of how many bytes, registered how.
 struct arena_shape {
@@ -110,7 +113,7 @@ class device_arena {
     }
     rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{device}};
     void* base = nullptr;
-    CUCASCADE_CUDA_TRY(cudaMalloc(&base, *shape.bytes()));
+    check_cuda_status(cudaMalloc(&base, *shape.bytes()));
     _base = static_cast<std::uint8_t*>(base);
   }
 
@@ -530,6 +533,7 @@ std::shared_ptr<device_arena> arena_of(int device, config const& cfg)
 /// none.
 std::atomic<int> copy_event_query_failure{cudaSuccess};
 std::atomic<int> copy_stream_query_failure{cudaSuccess};
+std::atomic<bool> stream_fault_observed{false};
 /// See detail::fail_worker_setup_for_testing: the status a worker thread takes for selecting its
 /// GPU instead of the real one; cudaSuccess for none.
 std::atomic<int> worker_setup_failure{cudaSuccess};
@@ -538,6 +542,9 @@ std::atomic<int> worker_setup_failure{cudaSuccess};
 cudaError_t injected_or(cudaError_t real, std::atomic<int> const& injected) noexcept
 {
   auto const status = injected.load(std::memory_order_relaxed);
+  if (status != cudaSuccess && &injected == &copy_stream_query_failure) {
+    stream_fault_observed.store(true, std::memory_order_release);
+  }
   return status != cudaSuccess ? static_cast<cudaError_t>(status) : real;
 }
 
@@ -555,7 +562,7 @@ class worker_startup {
   {
     std::exception_ptr error;
     try {
-      CUCASCADE_CUDA_TRY(injected_or(cudaSetDevice(device), worker_setup_failure));
+      check_cuda_status(injected_or(cudaSetDevice(device), worker_setup_failure));
     } catch (...) {
       error = std::current_exception();
     }
@@ -581,15 +588,27 @@ class worker_startup {
   std::exception_ptr _error;
 };
 
-/// Wait for everything queued on @p stream.  cudaSuccess once it has finished, or the terminal
-/// status (see terminal_cuda_status) once the GPU's context is out of service, so nothing queued
-/// on it can run any more.  Any other error does not show either -- it may be earlier
-/// asynchronous work's -- so the wait goes on.
-cudaError_t drain(cudaStream_t stream) noexcept
+struct drain_result {
+  cudaError_t stop_status{cudaSuccess};
+  cudaError_t fatal_status{cudaSuccess};
+};
+
+/// Wait for everything queued on @p stream.  stop_status is cudaSuccess once it has finished,
+/// or the terminal status (see terminal_cuda_status) once the GPU's context is out of service,
+/// so nothing queued on it can run any more.  Any non-terminal fatal_io_status (e.g.
+/// cudaErrorECCUncorrectable) is preserved in fatal_status while continuing to drain.
+drain_result drain(cudaStream_t stream) noexcept
 {
+  drain_result res{};
   for (;;) {
-    auto const status = cudaStreamSynchronize(stream);
-    if (status == cudaSuccess || cucascade::terminal_cuda_status(status)) { return status; }
+    auto const status = injected_or(cudaStreamSynchronize(stream), copy_stream_query_failure);
+    if (cucascade::io::detail::fatal_io_status(status) && res.fatal_status == cudaSuccess) {
+      res.fatal_status = status;
+    }
+    if (status == cudaSuccess || cucascade::terminal_cuda_status(status)) {
+      res.stop_status = status;
+      return res;
+    }
     std::ignore = cudaGetLastError();
     std::this_thread::sleep_for(std::chrono::milliseconds{1});
   }
@@ -664,8 +683,14 @@ void release_arenas_for_testing() noexcept
   store.arenas.clear();
 }
 
+bool stream_fault_observed_for_testing() noexcept
+{
+  return stream_fault_observed.load(std::memory_order_acquire);
+}
+
 void fail_copy_queries_for_testing(int event_error, int stream_error) noexcept
 {
+  stream_fault_observed.store(false, std::memory_order_relaxed);
   copy_event_query_failure.store(event_error, std::memory_order_relaxed);
   copy_stream_query_failure.store(stream_error, std::memory_order_relaxed);
 }
@@ -746,7 +771,7 @@ struct cufile_reactor::part {
   /// Recorded at submission on the stream of the buffer @c device points into:
   /// a lane touches the buffer only after it.  Goes back to the reactor's
   /// @c gate_pool with its last part.
-  std::shared_ptr<cuda::cuda_event> gate;
+  std::shared_ptr<io::detail::io_event> gate;
 };
 
 /// A non-blocking stream of the current device, at its greatest priority when asked (CUDA: lower
@@ -757,8 +782,8 @@ class lane_stream {
   {
     int least    = 0;
     int greatest = 0;
-    if (high_priority) { CUCASCADE_CUDA_TRY(cudaDeviceGetStreamPriorityRange(&least, &greatest)); }
-    CUCASCADE_CUDA_TRY(cudaStreamCreateWithPriority(
+    if (high_priority) { check_cuda_status(cudaDeviceGetStreamPriorityRange(&least, &greatest)); }
+    check_cuda_status(cudaStreamCreateWithPriority(
       &_stream, cudaStreamNonBlocking, high_priority ? greatest : least));
   }
   ~lane_stream() { std::ignore = cudaStreamDestroy(_stream); }
@@ -809,7 +834,7 @@ struct recycler {
 };
 
 /// The reactor's gate events: a request takes one per caller stream instead of creating it.
-struct cufile_reactor::gate_pool : recycler<cuda::cuda_event> {};
+struct cufile_reactor::gate_pool : recycler<io::detail::io_event> {};
 
 /// The streams the slot -> destination copies of read segments run on, one per segment in
 /// flight: a copy waiting for its caller's earlier work holds up no other caller's copy, as it
@@ -848,7 +873,7 @@ class host_bounce {
   explicit host_bounce(std::size_t bytes) : _bytes(bytes)
   {
     void* data = nullptr;
-    CUCASCADE_CUDA_TRY(cudaMallocHost(&data, bytes));
+    check_cuda_status(cudaMallocHost(&data, bytes));
     _data = static_cast<std::uint8_t*>(data);
   }
   ~host_bounce() { std::ignore = cudaFreeHost(_data); }
@@ -887,8 +912,8 @@ struct cufile_reactor::lane {
   /// Block until everything queued on the lane's stream has finished.
   void drain()
   {
-    done.record(stream);
-    done.synchronize();
+    check_cuda_status(cudaEventRecord(done.get(), stream.value()));
+    check_cuda_status(done.synchronize_no_throw());
   }
 
   /// The lane's bounce buffer, taken on its first segment of a file without a cuFile handle.
@@ -900,13 +925,16 @@ struct cufile_reactor::lane {
 
   /// The lane's own stream: its copies never queue behind another lane's.
   lane_stream stream;
-  cuda::cuda_event done{cudaEventBlockingSync | cudaEventDisableTiming};
+  io::detail::io_event done{cudaEventBlockingSync | cudaEventDisableTiming};
   /// Write lanes: the unaligned head and tail of a write, a granule each.
   std::vector<std::uint8_t> edges;
   std::unique_ptr<host_bounce> bounced;
   /// Set, to the terminal status, by a read whose copy stream could not be drained before the
   /// GPU's context went out of service: the lane retires its slot instead of giving it back.
   cudaError_t retire_status{cudaSuccess};
+  /// First fatal_io_status seen while draining a failed segment whose stream still finished;
+  /// reported without retiring the slot/stream.
+  cudaError_t drain_fatal_status{cudaSuccess};
   /// Trace only: the segment the lane serves counts in the trace's copying gauge.
   bool tracing_copy{false};
   std::thread thread;
@@ -948,10 +976,12 @@ struct cufile_reactor::copy_job {
   std::size_t slot{0};
   std::size_t bytes{0};  // destination bytes the copies move
   std::shared_ptr<lane_stream> stream;
-  std::shared_ptr<cuda::cuda_event> done;
+  std::shared_ptr<io::detail::io_event> done;
   /// Set once a query of @c done failed: the completion thread then queries @c stream instead,
   /// since cudaEventQuery also reports errors of earlier asynchronous work.
   bool suspect{false};
+  /// First fatal_io_status observed on @c stream while watching this copy job.
+  cudaError_t fatal_status{cudaSuccess};
   // Trace only: when the read returned, and timing events around the copies.
   trace::clk::time_point t_copy{};
   cudaEvent_t t0{nullptr};
@@ -1084,27 +1114,35 @@ void cufile_reactor::shutdown()
   _stopping.store(true, std::memory_order_release);
   if (_arena != nullptr) { _arena->wake_all(); }
   for (auto* set : {_readers.get(), _writers.get()}) {
-    std::deque<segment> pending;
     {
       std::lock_guard const lock(set->mutex);
       set->stopped = true;
-      pending      = std::move(set->high);
-      pending.insert(pending.end(),
-                     std::make_move_iterator(set->low.begin()),
-                     std::make_move_iterator(set->low.end()));
-      set->high.clear();
-      set->low.clear();
     }
     set->ready.notify_all();
     for (auto& lane : set->lanes) {
       if (lane->thread.joinable()) { lane->thread.join(); }
     }
-    for (auto const& work : pending) {
-      _queued_bytes.fetch_sub(work.window.size, std::memory_order_relaxed);
-      work.fail(std::make_error_code(std::errc::operation_canceled));
+    std::size_t drained = 0;
+    for (;;) {
+      std::optional<segment> work;
+      {
+        std::lock_guard const lock(set->mutex);
+        if (!set->high.empty()) {
+          work.emplace(std::move(set->high.front()));
+          set->high.pop_front();
+        } else if (!set->low.empty()) {
+          work.emplace(std::move(set->low.front()));
+          set->low.pop_front();
+        } else {
+          break;
+        }
+      }
+      _queued_bytes.fetch_sub(work->window.size, std::memory_order_relaxed);
+      work->fail(std::make_error_code(std::errc::operation_canceled));
+      ++drained;
     }
-    if (_trace != nullptr && set == _readers.get() && !pending.empty()) {
-      auto const n = -static_cast<int>(pending.size());
+    if (_trace != nullptr && set == _readers.get() && drained != 0) {
+      auto const n = -static_cast<int>(drained);
       _trace->with([&](auto now) {
         _trace->queued.step(n, now);
         _trace->outstanding.step(n, now);
@@ -1175,30 +1213,48 @@ void cufile_reactor::enqueue(std::unique_ptr<grouped_io_request> request) noexce
     return;
   }
 
-  auto& set = request->front().is_write() ? *_writers : *_readers;
-  if (_trace != nullptr && &set == _readers.get()) {
+  auto& set                     = request->front().is_write() ? *_writers : *_readers;
+  bool const track_reader_trace = (_trace != nullptr && &set == _readers.get());
+  if (track_reader_trace) {
     auto const n = static_cast<int>(segments.size());
     _trace->with([&](auto now) {
       _trace->outstanding.step(n, now);
       _trace->queued.step(n, now);
     });
   }
+  static_assert(std::is_nothrow_move_constructible_v<segment>);
+  std::size_t pushed = 0;
+  grouped_coordinator::error_type reject_error =
+    std::make_error_code(std::errc::operation_canceled);
   {
     std::lock_guard const lock(set.mutex);
     if (!set.stopped) {
       auto& queue = request->priority == io_priority::low ? set.low : set.high;
-      for (auto& work : segments) {
-        _queued_bytes.fetch_add(work.window.size, std::memory_order_relaxed);
-        queue.push_back(std::move(work));
+      try {
+        for (; pushed < segments.size(); ++pushed) {
+          auto const bytes = segments[pushed].window.size;
+          queue.push_back(std::move(segments[pushed]));
+          _queued_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        }
+      } catch (...) {
+        auto err     = std::current_exception();
+        reject_error = err ? std::move(err) : io::detail::fallback_bad_alloc_ptr();
       }
-      segments.clear();
     }
   }
-  set.ready.notify_all();
+  if (pushed > 0) { set.ready.notify_all(); }
 
-  // A reactor that is not running takes no work.
-  for (auto const& work : segments) {
-    work.fail(std::make_error_code(std::errc::operation_canceled));
+  auto const unqueued = segments.size() - pushed;
+  if (track_reader_trace && unqueued > 0) {
+    auto const n = -static_cast<int>(unqueued);
+    _trace->with([&](auto now) {
+      _trace->queued.step(n, now);
+      _trace->outstanding.step(n, now);
+    });
+  }
+  // Fail only the un-enqueued suffix; the pushed prefix is owned by the workers.
+  for (std::size_t i = pushed; i < segments.size(); ++i) {
+    segments[i].fail(reject_error);
   }
 }
 
@@ -1217,7 +1273,7 @@ std::vector<cufile_reactor::segment> cufile_reactor::plan(grouped_io_request con
   // The gates are recorded on the callers' streams, which live on this GPU.
   rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{_device}};
   std::vector<part> parts;
-  std::shared_ptr<cuda::cuda_event> gate;
+  std::shared_ptr<io::detail::io_event> gate;
   ::cuda::stream_ref gated = request.slices.front().d_buffer.stream;
   for (auto const& slice : request.slices) {
     if (!slice.has_device_request() || slice.has_host_request() || slice.rng.empty() ||
@@ -1229,7 +1285,7 @@ std::vector<cufile_reactor::segment> cufile_reactor::plan(grouped_io_request con
     if (gate == nullptr || slice.d_buffer.stream != gated) {
       gated = slice.d_buffer.stream;
       gate  = _gates->take();
-      gate->record(gated);
+      check_cuda_status(cudaEventRecord(gate->get(), gated.get()));
     }
     auto const begin = slice.rng.offset;
     auto const end   = slice.rng.end();
@@ -1319,12 +1375,25 @@ void cufile_reactor::run(lane_set& set, lane& self)
         // The reactor shuts down while every slot is held, maybe by another reactor of the GPU.
         work->fail(std::make_error_code(std::errc::operation_canceled));
       } else {
-        work->fail(std::make_exception_ptr(
-          std::system_error(std::make_error_code(std::errc::io_error),
-                            "cufile_reactor: every " + std::string{writing ? "write" : "read"} +
-                              " slot of GPU " + std::to_string(_device) +
-                              "'s arena is retired (its CUDA context went out of service)")));
+        std::exception_ptr err;
+        try {
+          err = std::make_exception_ptr(
+            std::system_error(std::make_error_code(std::errc::io_error),
+                              "cufile_reactor: every " + std::string{writing ? "write" : "read"} +
+                                " slot of GPU " + std::to_string(_device) +
+                                "'s arena is retired (its CUDA context went out of service)"));
+        } catch (...) {
+          err = std::current_exception();
+          if (!err) { err = io::detail::fallback_bad_alloc_ptr(); }
+        }
+        work->fail(err);
       }
+      settled();
+      continue;
+    }
+    if (!work->coordinator->should_continue()) {
+      _arena->give_slot(writing, *slot);
+      work->fail(std::make_error_code(std::errc::operation_canceled));
       settled();
       continue;
     }
@@ -1332,41 +1401,46 @@ void cufile_reactor::run(lane_set& set, lane& self)
       traced->with([&](auto now) { traced->slot_wait_ns += trace::ns_between(t_slot, now); });
     }
     std::exception_ptr failure;
-    bool handed_off = false;
+    bool fatal_failure = false;
     try {
       if (writing) {
         write_segment(self, *slot, *work);
-      } else {
-        handed_off = read_segment(self, *slot, *work);
-      }
-    } catch (...) {
-      failure = std::current_exception();
-      // Nothing of the lane may still be using the slot, or the caller's buffers when the
-      // request resolves: wait for its work -- or, when the GPU's context goes out of service
-      // first (nothing queued on it runs any more), retire the slot for good and fail the
-      // segment with that terminal status.
-      auto terminal = drain(self.stream.value());
-      if (terminal == cudaSuccess) { terminal = std::exchange(self.retire_status, cudaSuccess); }
-      if (terminal != cudaSuccess) {
-        CUCASCADE_LOG_ERROR(
-          "cufile_reactor: GPU {}'s CUDA context is out of service ({}); a failed segment's arena "
-          "slot is retired",
-          _device,
-          cudaGetErrorName(terminal));
-        _arena->retire_slot(writing);
-        work->fail(terminal);
-        if (std::exchange(self.tracing_copy, false)) {
-          traced->with([&](auto now) { traced->copying.step(-1, now); });
-        }
-        settled();
+      } else if (read_segment(self, *slot, *work)) {
+        // The completion thread owns the slot and settles the segment.
         continue;
       }
+    } catch (cuda_status_error const& error) {
+      failure       = std::current_exception();
+      fatal_failure = io::detail::fatal_io_status(error.error_code());
+    } catch (...) {
+      failure = std::current_exception();
     }
-    // The completion thread gives the slot back and settles the segment once its copies finish;
-    // the lane goes straight on to the next read.
-    if (handed_off) { continue; }
-    _arena->give_slot(writing, *slot);
+
+    cudaError_t report  = cudaSuccess;
+    cudaError_t retired = cudaSuccess;
     if (failure != nullptr) {
+      // Drain any submitted prefix. Report the first fatal error from submission,
+      // the async copy stream or the lane stream, in that order. Only a terminal
+      // stream result retires the slot.
+      auto const drained = drain(self.stream.value());
+      auto const prior   = std::exchange(self.drain_fatal_status, cudaSuccess);
+      if (!fatal_failure) { report = prior != cudaSuccess ? prior : drained.fatal_status; }
+      retired = std::exchange(self.retire_status, cudaSuccess);
+      if (retired == cudaSuccess) { retired = drained.stop_status; }
+    }
+    if (retired != cudaSuccess) {
+      CUCASCADE_LOG_ERROR(
+        "cufile_reactor: GPU {}'s CUDA context is out of service ({}); a failed segment's arena "
+        "slot is retired",
+        _device,
+        cudaGetErrorName(retired));
+      _arena->retire_slot(writing);
+    } else {
+      _arena->give_slot(writing, *slot);
+    }
+    if (report != cudaSuccess) {
+      work->fail(report);
+    } else if (failure != nullptr) {
       work->fail(failure);
     } else {
       work->settle();
@@ -1430,7 +1504,7 @@ std::size_t cufile_reactor::read_bounced(lane& self, std::size_t slot, segment c
   while (done < work.window.size) {
     auto const want = std::min(bounce.size(), work.window.size - done);
     auto const got  = _host.host_read(*work.file, work.window.offset + done, want, bounce.data());
-    CUCASCADE_CUDA_TRY(cudaMemcpyAsync(
+    check_cuda_status(cudaMemcpyAsync(
       staged + done, bounce.data(), got, cudaMemcpyHostToDevice, self.stream.value()));
     self.drain();  // before the bounce buffer is refilled
     done += got;
@@ -1471,15 +1545,15 @@ bool cufile_reactor::read_segment(lane& self, std::size_t slot, segment& work)
   }
   // The trace's GPU copy time starts once the callers' earlier work is done.
   auto const enqueue = [&](::cuda::stream_ref stream, cudaEvent_t t0, cudaEvent_t t1) {
-    cuda::cuda_event const* waited = nullptr;
+    io::detail::io_event const* waited = nullptr;
     for (auto const& p : work.parts) {
       if (p.gate.get() != waited) {
-        p.gate->wait(stream);
+        check_cuda_status(cudaStreamWaitEvent(stream.get(), p.gate->get(), 0));
         waited = p.gate.get();
       }
     }
     if (t0 != nullptr) { std::ignore = cudaEventRecord(t0, stream.get()); }
-    CUCASCADE_CUDA_TRY(copies.enqueue(stream));
+    check_cuda_status(copies.enqueue(stream));
     if (t1 != nullptr) { std::ignore = cudaEventRecord(t1, stream.get()); }
   };
 
@@ -1499,7 +1573,7 @@ bool cufile_reactor::read_segment(lane& self, std::size_t slot, segment& work)
       }
       enqueue(*copy_stream, job.t0, job.t1);
       job.done = _copy_events->take();
-      job.done->record(*copy_stream);
+      check_cuda_status(cudaEventRecord(job.done->get(), copy_stream->value()));
       // Neither can throw once the job is queued, so the segment -- and the credits of its
       // parts -- stays the lane's to fail until the completion thread has it.
       static_assert(std::is_nothrow_move_constructible_v<copy_job> &&
@@ -1511,8 +1585,12 @@ bool cufile_reactor::read_segment(lane& self, std::size_t slot, segment& work)
       // Nothing may still be using the slot, or the caller's buffers, once the lane fails the
       // segment.  When the context goes out of service first, the lane retires the slot, and
       // the stream never serves another segment.
-      if (auto const terminal = drain(copy_stream->value()); terminal != cudaSuccess) {
-        self.retire_status = terminal;
+      auto const drained = drain(copy_stream->value());
+      if (drained.fatal_status != cudaSuccess && self.drain_fatal_status == cudaSuccess) {
+        self.drain_fatal_status = drained.fatal_status;
+      }
+      if (drained.stop_status != cudaSuccess) {
+        self.retire_status = drained.stop_status;
         std::lock_guard const lock(_completer->mutex);
         _completer->quarantined.push_back(copy_stream);  // reserved: never reallocates
       }
@@ -1583,6 +1661,9 @@ void cufile_reactor::complete_copies()
         status = injected_or(cudaStreamQuery(job.stream->value()), copy_stream_query_failure);
         if (status != cudaSuccess && status != cudaErrorNotReady &&
             !cucascade::terminal_cuda_status(status)) {
+          if (cucascade::io::detail::fatal_io_status(status) && job.fatal_status == cudaSuccess) {
+            job.fatal_status = status;
+          }
           // Not shown done, and the context is not shown out of service: the copies may still
           // run, so the slot and the caller's buffers stay theirs.  Keep watching.
           std::ignore = cudaGetLastError();
@@ -1594,9 +1675,13 @@ void cufile_reactor::complete_copies()
         continue;
       }
       if (status == cudaSuccess) {
-        finish_copy(job);
+        if (job.fatal_status != cudaSuccess) {
+          fail_drained_copy(job, job.fatal_status);
+        } else {
+          finish_copy(job);
+        }
       } else {
-        retire_copy(job, status);
+        retire_copy(job, job.fatal_status != cudaSuccess ? job.fatal_status : status);
       }
       if (i + 1 != active.size()) { active[i] = std::move(active.back()); }
       active.pop_back();
@@ -1634,6 +1719,22 @@ void cufile_reactor::finish_copy(copy_job& job) noexcept
   job.stream.reset();  // back to the pool
 }
 
+void cufile_reactor::fail_drained_copy(copy_job& job, cudaError_t status) noexcept
+{
+  if (job.t0 != nullptr) {
+    std::ignore = cudaEventDestroy(job.t0);
+    std::ignore = cudaEventDestroy(job.t1);
+    _trace->with([&](auto now) {
+      _trace->copying.step(-1, now);
+      _trace->outstanding.step(-1, now);
+    });
+  }
+  _arena->give_slot(false, job.slot);
+  job.work.fail(status);
+  job.done.reset();    // back to the pool
+  job.stream.reset();  // back to the pool
+}
+
 void cufile_reactor::retire_copy(copy_job& job, cudaError_t status) noexcept
 {
   // The GPU's context is out of service, so the copies cannot run any more: the caller learns of
@@ -1663,7 +1764,7 @@ void cufile_reactor::write_bounced(
   auto* const staged = _arena->base() + slot;
   for (std::size_t done = 0; done < size;) {
     auto const n = std::min(bounce.size(), size - done);
-    CUCASCADE_CUDA_TRY(cudaMemcpyAsync(
+    check_cuda_status(cudaMemcpyAsync(
       bounce.data(), staged + done, n, cudaMemcpyDeviceToHost, self.stream.value()));
     self.drain();
     _host.host_write(*work.file, offset + done, n, bounce.data());
@@ -1689,12 +1790,12 @@ void cufile_reactor::write_segment(lane& self, std::size_t slot, segment const& 
   // Source -> slot (body) and host memory (head, tail), after the work the
   // caller queued before the write.
   ::cuda::stream_ref const stream = self.stream;
-  source.gate->wait(stream);
+  check_cuda_status(cudaStreamWaitEvent(stream.get(), source.gate->get(), 0));
   cuda::device_copy_batch copies;
   copies.add(self.edges.data(), source.device, head);
   copies.add(_arena->base() + slot, source.device + head, body);
   copies.add(self.edges.data() + block, source.device + head + body, tail);
-  CUCASCADE_CUDA_TRY(copies.enqueue(stream));
+  check_cuda_status(copies.enqueue(stream));
   self.drain();
 
   // Slot -> file: through cuFile, or through host memory for a file cuFile could not register.

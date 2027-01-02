@@ -45,10 +45,22 @@ struct reactor_events {
   /// Called right before a data GET is handed to the transport (worker thread); a throw is
   /// treated as a failure of the transport's submit.
   std::function<void(std::string_view key)> before_get_submit;
+  /// Override device selection before checking a parked copy's stream. Called on the
+  /// worker with true for shutdown synchronization. Return 0 for the real result.
+  std::function<int(bool synchronize)> copy_device_error;
 };
 
 /// Install @p events (nullptr removes them).  Not synchronized with running reactors: install
 /// before starting the reactor under test and remove after shutting it down.
 void set_reactor_events(reactor_events const* events) noexcept;
+
+/// Force post-copy cudaEventRecord failures during H2D staging tests.
+void set_copy_event_record_failure_for_testing(bool enabled) noexcept;
+
+/// Override H2D copy event query, stream query, and shutdown stream sync statuses with raw
+/// cudaError_t values (0 / cudaSuccess disables each override).
+void fail_copy_queries_for_testing(int event_error,
+                                   int stream_error = 0,
+                                   int sync_error   = 0) noexcept;
 
 }  // namespace cucascade::io::rest::testing
