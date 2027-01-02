@@ -3146,6 +3146,7 @@ void fs_cache::evict_loop(const std::stop_token& st, std::weak_ptr<ioctx> const&
   std::unordered_map<int, std::vector<std::byte*>> reclaim_by_numa;
   // Reclaim candidates by eviction priority, refilled every round.
   std::array<std::vector<cached_chunk*>, cached_chunk::eviction_priority_levels> by_priority;
+  std::chrono::steady_clock::time_point last_bg_staging_nudge{};
   while (!_shutting_down && !st.stop_requested()) {
     cache_request entry;
     // A stop sentinel from a new producer (e.g. the reaper) can allocate
@@ -3256,22 +3257,35 @@ void fs_cache::evict_loop(const std::stop_token& st, std::weak_ptr<ioctx> const&
         if (before > 0) {
           auto const usage  = _pool->max_system_wide_usage();
           auto const budget = _pool->max_allowed_budget_for_prefetching();
-          if (ctx->reclaim_idle_staging()) {
-            _counters.staging_reclaim_nudges.fetch_add(1, std::memory_order_relaxed);
-            // Explicit demand must be serviced even when background pressure subsides.
-            if (!eviction_requested && usage > budget && usage - budget <= before) {
-              auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{5};
-              while (!_shutting_down.load(std::memory_order_acquire) && !st.stop_requested() &&
-                     _pool->should_start_evicting() &&
-                     std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(std::chrono::microseconds{200});
+          auto const now    = std::chrono::steady_clock::now();
+          bool const can_avoid_eviction =
+            !eviction_requested && usage > budget && usage - budget <= before;
+          bool const excess_background_staging =
+            !eviction_requested && before >= (budget / 100U) &&
+            (last_bg_staging_nudge == std::chrono::steady_clock::time_point{} ||
+             now - last_bg_staging_nudge >= std::chrono::milliseconds{500});
+          if (eviction_requested || can_avoid_eviction || excess_background_staging) {
+            if (!eviction_requested && !can_avoid_eviction) { last_bg_staging_nudge = now; }
+            if (ctx->reclaim_idle_staging()) {
+              _counters.staging_reclaim_nudges.fetch_add(1, std::memory_order_relaxed);
+              // Explicit demand must be serviced even when background pressure subsides.
+              if (can_avoid_eviction) {
+                auto const deadline =
+                  std::chrono::steady_clock::now() + std::chrono::milliseconds{5};
+                while (!_shutting_down.load(std::memory_order_acquire) && !st.stop_requested() &&
+                       _pool->should_start_evicting() &&
+                       std::chrono::steady_clock::now() < deadline) {
+                  std::this_thread::sleep_for(std::chrono::microseconds{200});
+                }
+              }
+              staging_held = ctx->host_staging_bytes();
+              if (usage > budget && before > staging_held &&
+                  before - staging_held >= usage - budget) {
+                staging_covered_deficit = true;
               }
             }
-            staging_held = ctx->host_staging_bytes();
-            if (usage > budget && before > staging_held &&
-                before - staging_held >= usage - budget) {
-              staging_covered_deficit = true;
-            }
+          } else {
+            staging_held = before;
           }
         }
       }
