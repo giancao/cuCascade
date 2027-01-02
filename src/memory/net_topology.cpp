@@ -415,6 +415,47 @@ std::optional<std::string> select_egress_interface(std::string_view configured,
   return default_route_interface(roots);
 }
 
+/// Per-NIC link speed in Mb/s for Amazon EC2 ENA instances whose sysfs `/speed` returns -1.
+/// Multi-NIC instance totals are divided by network-card count; g7.8xlarge reflects its measured
+/// 100 Gbps S3 burst ceiling.
+unsigned ec2_ena_link_speed_mbps(std::string_view product_name) noexcept
+{
+  struct entry {
+    std::string_view type;
+    unsigned mbps;
+  };
+  static constexpr std::array<entry, 25> table{{
+    {"g7.2xlarge", 50'000},        {"g7.4xlarge", 50'000},          {"g7.8xlarge", 100'000},
+    {"g7.12xlarge", 175'000},      {"g7.24xlarge", 350'000},        {"g7.48xlarge", 350'000},
+    {"g7e.2xlarge", 50'000},       {"g7e.4xlarge", 50'000},         {"g7e.8xlarge", 100'000},
+    {"g7e.12xlarge", 400'000},     {"g7e.24xlarge", 400'000},       {"g7e.48xlarge", 400'000},
+    {"g6e.48xlarge", 400'000},     {"g6.48xlarge", 100'000},        {"g5.48xlarge", 100'000},
+    {"p4d.24xlarge", 100'000},     {"p4de.24xlarge", 100'000},      {"p5.4xlarge", 100'000},
+    {"p5.48xlarge", 400'000},      {"p5e.48xlarge", 400'000},       {"p5en.48xlarge", 400'000},
+    {"p6-b200.48xlarge", 400'000}, {"p6e-gb200.36xlarge", 400'000}, {"p6-b300.48xlarge", 400'000},
+    {"trn2.48xlarge", 400'000},
+  }};
+  for (auto const& e : table) {
+    if (e.type == product_name) { return e.mbps; }
+  }
+  return 0u;
+}
+
+unsigned discover_link_speed_mbps(fs::path const& if_dir,
+                                  fs::path const& dev,
+                                  discovery_roots const& roots)
+{
+  if (auto const speed = read_int(if_dir / "speed"); speed && *speed > 0) {
+    return static_cast<unsigned>(*speed);
+  }
+  auto const pci_vendor = read_line(dev / "vendor");
+  if (!pci_vendor || *pci_vendor != "0x1d0f") { return 0u; }
+  auto const sys_vendor = read_line(sys_path(roots, "devices/virtual/dmi/id/sys_vendor"));
+  if (!sys_vendor || *sys_vendor != "Amazon EC2") { return 0u; }
+  auto const product = read_line(sys_path(roots, "devices/virtual/dmi/id/product_name"));
+  return product ? ec2_ena_link_speed_mbps(*product) : 0u;
+}
+
 std::optional<nic_topology> discover_nic(std::string_view interface, discovery_roots const& roots)
 {
   if (interface.empty() || interface == "lo" || interface.find('/') != std::string_view::npos) {
@@ -425,13 +466,14 @@ std::optional<nic_topology> discover_nic(std::string_view interface, discovery_r
   if (!fs::exists(if_dir, ec)) { return std::nullopt; }
 
   nic_topology topo;
-  topo.interface   = std::string{interface};
-  auto const dev   = if_dir / "device";
-  topo.pci_address = pci_address_of(dev);
-  topo.numa_node   = read_int(dev / "numa_node").value_or(-1);
-  topo.mtu         = read_int(if_dir / "mtu").value_or(0);
-  topo.rx_queues   = count_queue_dirs(if_dir / "queues", "rx-");
-  topo.tx_queues   = count_queue_dirs(if_dir / "queues", "tx-");
+  topo.interface       = std::string{interface};
+  auto const dev       = if_dir / "device";
+  topo.pci_address     = pci_address_of(dev);
+  topo.numa_node       = read_int(dev / "numa_node").value_or(-1);
+  topo.mtu             = read_int(if_dir / "mtu").value_or(0);
+  topo.link_speed_mbps = discover_link_speed_mbps(if_dir, dev, roots);
+  topo.rx_queues       = count_queue_dirs(if_dir / "queues", "rx-");
+  topo.tx_queues       = count_queue_dirs(if_dir / "queues", "tx-");
 
   auto const msi = read_msi_irqs(dev);
   for (auto const& [irq, name] : read_interrupt_names(roots)) {
