@@ -441,17 +441,22 @@ unsigned ec2_ena_link_speed_mbps(std::string_view product_name) noexcept
   return 0u;
 }
 
+bool is_aws_ena_nic(fs::path const& dev, discovery_roots const& roots)
+{
+  auto const pci_vendor = read_line(dev / "vendor");
+  if (!pci_vendor || *pci_vendor != "0x1d0f") { return false; }
+  auto const sys_vendor = read_line(sys_path(roots, "devices/virtual/dmi/id/sys_vendor"));
+  return sys_vendor.has_value() && *sys_vendor == "Amazon EC2";
+}
+
 unsigned discover_link_speed_mbps(fs::path const& if_dir,
-                                  fs::path const& dev,
+                                  bool is_aws_ena,
                                   discovery_roots const& roots)
 {
   if (auto const speed = read_int(if_dir / "speed"); speed && *speed > 0) {
     return static_cast<unsigned>(*speed);
   }
-  auto const pci_vendor = read_line(dev / "vendor");
-  if (!pci_vendor || *pci_vendor != "0x1d0f") { return 0u; }
-  auto const sys_vendor = read_line(sys_path(roots, "devices/virtual/dmi/id/sys_vendor"));
-  if (!sys_vendor || *sys_vendor != "Amazon EC2") { return 0u; }
+  if (!is_aws_ena) { return 0u; }
   auto const product = read_line(sys_path(roots, "devices/virtual/dmi/id/product_name"));
   return product ? ec2_ena_link_speed_mbps(*product) : 0u;
 }
@@ -471,7 +476,8 @@ std::optional<nic_topology> discover_nic(std::string_view interface, discovery_r
   topo.pci_address     = pci_address_of(dev);
   topo.numa_node       = read_int(dev / "numa_node").value_or(-1);
   topo.mtu             = read_int(if_dir / "mtu").value_or(0);
-  topo.link_speed_mbps = discover_link_speed_mbps(if_dir, dev, roots);
+  topo.is_aws_ena      = is_aws_ena_nic(dev, roots);
+  topo.link_speed_mbps = discover_link_speed_mbps(if_dir, topo.is_aws_ena, roots);
   topo.rx_queues       = count_queue_dirs(if_dir / "queues", "rx-");
   topo.tx_queues       = count_queue_dirs(if_dir / "queues", "tx-");
 

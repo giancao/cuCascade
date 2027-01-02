@@ -84,6 +84,8 @@ struct nic_topology {
   /// Link speed in Mb/s from @c /sys/class/net/<if>/speed (or inferred from EC2 DMI for Amazon ENA
   /// virtual NICs whose driver reports -1); 0 when unknown.
   unsigned link_speed_mbps{0};
+  /// True when the backing PCI device is an Amazon ENA NIC (@c vendor == 0x1d0f) on Amazon EC2.
+  bool is_aws_ena{false};
   unsigned rx_queues{0};
   unsigned tx_queues{0};
   /// Queue IRQs ordered by (queue, irq).  Control vectors (async / cmd /

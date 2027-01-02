@@ -412,6 +412,7 @@ TEST_CASE("NIC link speed discovery from sysfs and EC2 ENA DMI fallback", "[net_
     host.write("sys/devices/virtual/dmi/id/product_name", "g7.8xlarge\n");
     auto const nic = discover_nic("eth0", host.roots());
     REQUIRE(nic.has_value());
+    CHECK(nic->is_aws_ena);
     CHECK(nic->link_speed_mbps == 200'000u);
   }
   SECTION("AWS ENA NIC with unreadable/-1 speed falls back to EC2 DMI table")
@@ -426,6 +427,7 @@ TEST_CASE("NIC link speed discovery from sysfs and EC2 ENA DMI fallback", "[net_
     host.write("sys/devices/virtual/dmi/id/product_name", "g7.24xlarge\n");
     auto const nic = discover_nic("enp39s0", host.roots());
     REQUIRE(nic.has_value());
+    CHECK(nic->is_aws_ena);
     CHECK(nic->link_speed_mbps == 350'000u);
   }
   SECTION("non-ENA interface does not use EC2 DMI fallback")
@@ -440,6 +442,7 @@ TEST_CASE("NIC link speed discovery from sysfs and EC2 ENA DMI fallback", "[net_
     host.write("sys/devices/virtual/dmi/id/product_name", "g7.24xlarge\n");
     auto const nic = discover_nic("veth0", host.roots());
     REQUIRE(nic.has_value());
+    CHECK_FALSE(nic->is_aws_ena);
     CHECK(nic->link_speed_mbps == 0u);
   }
 }
